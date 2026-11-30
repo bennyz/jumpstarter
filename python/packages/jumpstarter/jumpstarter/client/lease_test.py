@@ -1231,8 +1231,13 @@ class TestServeUnixAsync:
         lease.controller.Dial.assert_awaited_once()
 
     @pytest.mark.anyio
-    async def test_serve_unix_async_readiness_check_and_per_connection_dial(self):
-        """serve_unix_async calls readiness check once, then per-connection Dial for each socket connection."""
+    async def test_serve_unix_async_first_connection_uses_readiness_tunnel(self):
+        """The readiness Dial's tunnel serves the first connection; later ones Dial their own.
+
+        Every successful Dial makes the exporter open a router tunnel and wait on
+        the router for this client. Dropping the readiness response left that
+        tunnel open on the exporter for good, one per serve_unix_async.
+        """
 
         lease = object.__new__(Lease)
         lease.name = "test-lease"
@@ -1247,39 +1252,74 @@ class TestServeUnixAsync:
         async def mock_dial_with_retry():
             nonlocal dial_calls
             dial_calls += 1
-            return Mock(router_endpoint="test-endpoint", router_token="test-token")
+            return Mock(router_endpoint="test-endpoint", router_token=f"token-{dial_calls}")
 
-        # Mock connect_router_stream
         router_stream_calls = []
+        served = [anyio.Event(), anyio.Event()]
 
         @asynccontextmanager
         async def mock_connect_router_stream(endpoint, token, stream, tls_config, grpc_options):
             router_stream_calls.append((endpoint, token, tls_config, grpc_options))
+            served[len(router_stream_calls) - 1].set()
             yield
 
         with (
             patch.object(lease, "_dial_with_retry", side_effect=mock_dial_with_retry),
             patch("jumpstarter.client.lease.connect_router_stream", side_effect=mock_connect_router_stream),
+            anyio.fail_after(2),
         ):
             async with lease.serve_unix_async() as socket_path:
-                # Readiness check should have been called
                 assert dial_calls == 1
 
-                # Connect to the Unix socket
                 async with await anyio.connect_unix(socket_path):
-                    # Give the handler time to process
-                    await anyio.sleep(0.1)
+                    await served[0].wait()
+                # The first connection reused the readiness tunnel
+                assert dial_calls == 1
 
-        # Verify per-connection Dial was called
-        assert dial_calls == 2
+                async with await anyio.connect_unix(socket_path):
+                    await served[1].wait()
+                assert dial_calls == 2
 
-        # Verify connect_router_stream was called with correct args
-        assert len(router_stream_calls) == 1
-        endpoint, token, tls_config, grpc_options = router_stream_calls[0]
+        assert [token for _, token, _, _ in router_stream_calls] == ["token-1", "token-2"]
+        endpoint, _, tls_config, grpc_options = router_stream_calls[0]
         assert endpoint == "test-endpoint"
-        assert token == "test-token"
         assert tls_config is lease.tls_config
         assert grpc_options is lease.grpc_options
+
+    @pytest.mark.anyio
+    async def test_serve_unix_async_stale_readiness_tunnel_is_not_used(self):
+        """A readiness tunnel older than the reuse window is replaced by a fresh Dial."""
+        lease = object.__new__(Lease)
+        lease.name = "test-lease"
+        lease.exporter_name = "test-exporter"
+        lease.tls_config = Mock()
+        lease.grpc_options = {}
+        dial_calls = 0
+
+        async def mock_dial_with_retry():
+            nonlocal dial_calls
+            dial_calls += 1
+            return Mock(router_endpoint="test-endpoint", router_token=f"token-{dial_calls}")
+
+        tokens = []
+        served = anyio.Event()
+
+        @asynccontextmanager
+        async def mock_connect_router_stream(endpoint, token, *args):
+            tokens.append(token)
+            served.set()
+            yield
+
+        with (
+            patch.object(lease, "_dial_with_retry", side_effect=mock_dial_with_retry),
+            patch("jumpstarter.client.lease.connect_router_stream", side_effect=mock_connect_router_stream),
+            patch("jumpstarter.client.lease._READINESS_TUNNEL_MAX_AGE_SECONDS", -1.0),
+            anyio.fail_after(2),
+        ):
+            async with lease.serve_unix_async() as socket_path, await anyio.connect_unix(socket_path):
+                await served.wait()
+
+        assert tokens == ["token-2"]
 
     @pytest.mark.anyio
     @pytest.mark.parametrize(("code", "details", "transferred"), [
@@ -1300,7 +1340,8 @@ class TestServeUnixAsync:
         lease.dial_timeout = 0.5
         lease.lease_transferred = False
 
-        # Readiness succeeds, the first command fails, and the next recovers.
+        # Readiness succeeds and serves the first command, the second command's
+        # Dial fails, and the next recovers.
         calls = {"count": 0}
 
         async def mock_dial(request, *, timeout):
@@ -1328,6 +1369,9 @@ class TestServeUnixAsync:
             caplog.at_level(logging.WARNING, logger="jumpstarter.client.lease"),
         ):
             async with lease.serve_unix_async() as socket_path:
+                async with await anyio.connect_unix(socket_path):
+                    await served.wait()
+                served = anyio.Event()
                 async with await anyio.connect_unix(socket_path) as stream:
                     with pytest.raises(anyio.EndOfStream):
                         await stream.receive()
@@ -1426,11 +1470,16 @@ class TestServeUnixAsync:
             yield
 
         with patch("jumpstarter.client.lease.connect_router_stream", side_effect=mock_connect_router_stream):
-            async with lease.serve_unix_async() as socket_path, await anyio.connect_unix(socket_path):
-                await anyio.sleep(1)
+            async with lease.serve_unix_async() as socket_path:
+                # The first connection takes the readiness tunnel without a Dial
+                async with await anyio.connect_unix(socket_path):
+                    await anyio.sleep(0.1)
+                async with await anyio.connect_unix(socket_path):
+                    await anyio.sleep(1)
 
-        # The connection was served despite the blip
-        assert router_stream_calls == ["test-endpoint"]
+        # The second connection was served despite its Dial blip
+        assert calls["count"] == 3
+        assert router_stream_calls == ["test-endpoint", "test-endpoint"]
 
 
 @pytest.mark.anyio
@@ -1461,6 +1510,10 @@ async def test_dial_timeout_does_not_poison_next_shell_connection():
     lease.controller.Dial = dial
     with patch("jumpstarter.client.lease.connect_router_stream", connect_router), anyio.fail_after(1):
         async with lease.serve_unix_async() as path:
+            # The first connection takes the readiness tunnel without a Dial
+            async with await anyio.connect_unix(path):
+                await served.wait()
+            served = anyio.Event()
             async with await anyio.connect_unix(path) as stream:
                 with pytest.raises(anyio.EndOfStream):
                     await stream.receive()

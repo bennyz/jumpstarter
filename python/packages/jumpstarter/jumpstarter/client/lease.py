@@ -43,6 +43,10 @@ logger = logging.getLogger(__name__)
 _DIAL_ATTEMPT_TIMEOUT = 35.0
 # Per call, so releasing a lease takes at most twice this.
 _RELEASE_RPC_TIMEOUT_SECONDS = 15.0
+# How long the readiness Dial's router tunnel is kept for the first connection.
+# Callers connect right after serve_unix_async yields; this is far inside the
+# controller's 30 minute router token lifetime.
+_READINESS_TUNNEL_MAX_AGE_SECONDS = 60.0
 
 
 def _deadline_exceeded(exc: BaseException) -> bool:
@@ -418,16 +422,28 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
 
     @asynccontextmanager
     async def serve_unix_async(self):
-        # Wait for exporter readiness before accepting connections.
-        # The response is intentionally discarded — each connection needs
-        # its own Dial to get a unique router tunnel.
-        await self._dial_with_retry()
+        # Wait for exporter readiness before accepting connections. Each
+        # connection needs its own router tunnel, but a successful Dial already
+        # makes the exporter open one and wait for us on the router, which
+        # holds it until a peer arrives. Dropping the response would leave
+        # that tunnel open on the exporter, so the first connection uses it.
+        readiness_tunnel = [(await self._dial_with_retry(), time.monotonic())]
+
+        def _take_readiness_tunnel():
+            if not readiness_tunnel:
+                return None
+            response, dialed_at = readiness_tunnel.pop()
+            if time.monotonic() - dialed_at > _READINESS_TUNNEL_MAX_AGE_SECONDS:
+                return None
+            return response
 
         async def _tunnel_handler(stream):
             # A failed command tunnel closes only this socket. The listener
             # must stay up so other and later commands can keep working.
             try:
-                response = await self._dial_with_retry()
+                response = _take_readiness_tunnel()
+                if response is None:
+                    response = await self._dial_with_retry()
                 async with connect_router_stream(
                     response.router_endpoint,
                     response.router_token,

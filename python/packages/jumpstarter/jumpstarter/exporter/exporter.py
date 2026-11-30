@@ -1,3 +1,4 @@
+import gc
 import inspect
 import logging
 import math
@@ -79,6 +80,10 @@ _RESTARTABLE_STREAM_CODES = frozenset({
     grpc.StatusCode.PERMISSION_DENIED,
 })
 _TEMPORARY_STREAM_FAILURE_EXIT_CODE = 75  # EX_TEMPFAIL; service managers may restart this.
+# How long a client connection may outlive its lease's session before it is
+# cancelled. Connections that finish on their own (flushing the session's last
+# frames to the router) do so in milliseconds; this only ends ones that never will.
+_CLIENT_CONN_SESSION_GRACE = 5.0
 
 
 def _rpc_backoff(attempt: int) -> float:
@@ -1011,6 +1016,29 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         except Exception as e:  # noqa: BLE001
             logger.warning("Failed to handle client connection: %s", e)
 
+    async def _handle_client_conn_until_session_gone(self, session_closed: Event, *args: Any) -> None:
+        """Run _handle_client_conn, cancelling it once it outlives its lease's session.
+
+        Client connections run in the control-plane task group, not conn_tg, so
+        a client can still read afterLease hook logs after the lease ends. Once
+        the session itself is gone there is nothing left to bridge to, but a
+        connection whose router tunnel never got a client never ends on its own:
+        the router holds an unpaired stream open indefinitely. Without a bound,
+        each one kept a router connection and a session socket for the life of
+        the exporter.
+        """
+        async with create_task_group() as tg:
+
+            async def cancel_after_session_gone():
+                await session_closed.wait()
+                await sleep(_CLIENT_CONN_SESSION_GRACE)
+                logger.debug("Closing client connection that outlived its lease session")
+                tg.cancel_scope.cancel()
+
+            tg.start_soon(cancel_after_session_gone)
+            await self._handle_client_conn(*args)
+            tg.cancel_scope.cancel()
+
     async def _handle_end_session(self, lease_context: LeaseContext) -> None:
         """Handle EndSession requests from client.
 
@@ -1255,6 +1283,8 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             # process_connections starts iterating. This prevents a race condition where
             # the client dials immediately after lease acquisition but before the session is ready.
             listen_tx, listen_rx = create_memory_object_stream[jumpstarter_pb2.ListenResponse](max_buffer_size=10)
+            # Set once the session is gone; bounds how long client connections live.
+            session_closed = Event()
             try:
                 # Create session for the lease duration and populate lease_scope
                 # Uses dual sockets: main socket for clients, hook socket for j commands
@@ -1326,7 +1356,8 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                                         request.router_endpoint,
                                     )
                                     tg.start_soon(
-                                        self._handle_client_conn,
+                                        self._handle_client_conn_until_session_gone,
+                                        session_closed,
                                         lease_scope.socket_path,
                                         request.router_endpoint,
                                         request.router_token,
@@ -1359,6 +1390,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                         # Shield from cancellation so the hook can complete even during shutdown
                         await self._cleanup_after_lease(lease_scope)
             finally:
+                session_closed.set()
                 with CancelScope(shield=True):
                     await listen_tx.aclose()
                     await listen_rx.aclose()
@@ -1372,6 +1404,13 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                     lease_scope.before_lease_hook.set()
                 if not lease_scope.after_lease_hook_done.is_set():
                     lease_scope.after_lease_hook_done.set()
+                # Every grpc.aio call is in a reference cycle (Channel registers
+                # a done callback that holds the call), so the core call, and the
+                # router TCP connection it pins, is freed only by the cyclic
+                # garbage collector even after its channel is closed. An idle
+                # exporter rarely runs a full collection, so the lease's finished
+                # tunnels would pile up; collect once now that they are garbage.
+                gc.collect()
                 # session_for_lease has fully exited by now (gRPC graceful stop
                 # included), so LeaseFinished is the "transport is gone" signal
                 # the loop waits for before releasing the slot. Sent on every

@@ -1477,6 +1477,160 @@ class TestHandleLeaseConnections:
         assert conn_handled == ["router.example.com:443"]
         exporter._cleanup_after_lease.assert_awaited_once()
 
+    def _make_exporter_with_one_client_conn(self, client_conn):
+        """An exporter whose lease receives one client connection, handled by *client_conn*.
+
+        Returns (exporter, lease_ctx, session_closed).
+        """
+        from contextlib import asynccontextmanager
+
+        lease_ctx = make_lease_context(lease_name="conn-lease")
+        exporter = make_exporter(lease_ctx)
+        exporter.tls = None
+        exporter.grpc_options = []
+        exporter._started = True
+
+        mock_session = MagicMock()
+        mock_session.context_log_source.return_value = nullcontext()
+        mock_session.update_status = MagicMock()
+        mock_session.lease_context = None
+        session_closed = Event()
+
+        @asynccontextmanager
+        async def fake_session_for_lease():
+            try:
+                yield (mock_session, "/tmp/main.sock", "/tmp/hook.sock")
+            finally:
+                session_closed.set()
+
+        exporter.session_for_lease = fake_session_for_lease
+        exporter._handle_client_conn = client_conn
+        exporter._handle_end_session = AsyncMock()
+
+        async def fake_retry_stream(name, factory, tx, **kwargs):
+            conn_request = MagicMock()
+            conn_request.router_endpoint = "router.example.com:443"
+            conn_request.router_token = "tok123"
+            await tx.send(conn_request)
+            await anyio.sleep_forever()
+
+        exporter._retry_stream = fake_retry_stream
+        exporter._listen_stream_factory = MagicMock(return_value=MagicMock())
+        exporter._skip_stale_lease = AsyncMock(return_value=False)
+        return exporter, lease_ctx, session_closed
+
+    async def test_client_conn_that_outlives_its_session_is_cancelled(self):
+        """A client connection survives lease end and the afterLease hook, and ends after its session.
+
+        A router tunnel whose client never connects is held open by the router
+        indefinitely. Its handler used to run unbounded in the control-plane task
+        group, leaking a router connection and a session socket per lease.
+        """
+        conn_started = Event()
+        conn_finished = Event()
+        cancelled = []
+        session_closed_at_cancel = []
+
+        async def stuck_client_conn(socket_path, router_endpoint, router_token, tls, grpc_options):
+            conn_started.set()
+            try:
+                await anyio.sleep_forever()
+            except anyio.get_cancelled_exc_class():
+                cancelled.append(True)
+                session_closed_at_cancel.append(session_closed.is_set())
+                raise
+            finally:
+                conn_finished.set()
+
+        exporter, lease_ctx, session_closed = self._make_exporter_with_one_client_conn(stuck_client_conn)
+        conn_open_during_cleanup = []
+
+        async def fake_cleanup_after_lease(lease_scope):
+            conn_open_during_cleanup.append(not conn_finished.is_set())
+
+        exporter._cleanup_after_lease = AsyncMock(side_effect=fake_cleanup_after_lease)
+        lease_done = Event()
+
+        with patch("jumpstarter.exporter.exporter._CLIENT_CONN_SESSION_GRACE", 0.2):
+            async with create_task_group() as tg:
+
+                async def run_lease():
+                    await exporter.handle_lease("conn-lease", tg, lease_ctx)
+                    lease_done.set()
+
+                tg.start_soon(run_lease)
+                with fail_after(5):
+                    await conn_started.wait()
+                lease_ctx.lease_ended.set()
+                with fail_after(5):
+                    await lease_done.wait()
+                # Lease teardown does not wait for, or cut, client connections
+                assert not conn_finished.is_set()
+                with fail_after(5):
+                    await conn_finished.wait()
+                # The task group would hang here if the connection never ended
+
+        # Still open while the afterLease hook ran, so clients keep its logs
+        assert conn_open_during_cleanup == [True]
+        assert cancelled == [True]
+        assert session_closed_at_cancel == [True]
+
+    async def test_client_conn_finishing_within_grace_is_not_cancelled(self):
+        """A connection still flushing when the session closes is left to finish on its own."""
+        conn_finished = Event()
+        cancelled = []
+
+        async def flushing_client_conn(socket_path, router_endpoint, router_token, tls, grpc_options):
+            try:
+                await session_closed.wait()
+                await anyio.sleep(0.05)
+            except anyio.get_cancelled_exc_class():
+                cancelled.append(True)
+                raise
+            finally:
+                conn_finished.set()
+
+        exporter, lease_ctx, session_closed = self._make_exporter_with_one_client_conn(flushing_client_conn)
+        exporter._cleanup_after_lease = AsyncMock()
+
+        with patch("jumpstarter.exporter.exporter._CLIENT_CONN_SESSION_GRACE", 1.0):
+            async with create_task_group() as tg:
+                tg.start_soon(exporter.handle_lease, "conn-lease", tg, lease_ctx)
+                with fail_after(5):
+                    await anyio.sleep(0.05)
+                    lease_ctx.lease_ended.set()
+                    await conn_finished.wait()
+
+        assert cancelled == []
+
+    async def test_client_conn_watchdog_ends_with_its_connection(self):
+        """A connection that ends on its own leaves no watchdog behind while the session lives on."""
+        exporter = make_exporter(make_lease_context())
+        handled = []
+
+        async def quick_client_conn(*args):
+            handled.append(args)
+
+        exporter._handle_client_conn = quick_client_conn
+        session_closed = Event()  # never set
+
+        with fail_after(1):
+            await exporter._handle_client_conn_until_session_gone(session_closed, "/tmp/main.sock", "router", "tok")
+
+        assert handled == [("/tmp/main.sock", "router", "tok")]
+
+    async def test_handle_lease_collects_garbage_after_teardown(self):
+        """handle_lease runs a full collection so finished router tunnels release their sockets."""
+        lease_ctx = make_lease_context(lease_name="gc-lease")
+        exporter = make_exporter(lease_ctx)
+        exporter._skip_stale_lease = AsyncMock(return_value=True)
+
+        with patch("jumpstarter.exporter.exporter.gc.collect") as collect:
+            async with create_task_group() as tg:
+                await exporter.handle_lease("gc-lease", tg, lease_ctx)
+
+        collect.assert_called_once_with()
+
     async def test_handle_lease_finally_sets_before_lease_hook_fallback(self):
         """When no hook_executor, finally block sets before_lease_hook if unset."""
         from contextlib import asynccontextmanager

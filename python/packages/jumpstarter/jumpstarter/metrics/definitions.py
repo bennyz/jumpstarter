@@ -17,10 +17,6 @@ DRIVER_METRIC_PREFIX = "jumpstarter_driver_"
 _RESERVED_NAME_SUFFIXES = ("_total", "_bucket", "_sum", "_count", "_info", "_created")
 
 
-class MetricConflictError(ValueError):
-    """A metric family was redeclared with a different definition."""
-
-
 @dataclass(frozen=True, slots=True)
 class MetricDefinition:
     """One metric family, as registered and as published in the catalog."""

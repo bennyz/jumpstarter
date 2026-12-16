@@ -1,12 +1,9 @@
 from abc import ABCMeta, abstractmethod
 from collections.abc import AsyncGenerator, Generator
-from typing import TYPE_CHECKING, Any
 
 from .common import PowerReading
 from jumpstarter.driver import Driver, export
-
-if TYPE_CHECKING:
-    from jumpstarter.metrics.driver import DriverMetrics
+from jumpstarter.metrics import Histogram
 
 
 class PowerInterface(metaclass=ABCMeta):
@@ -55,45 +52,20 @@ class VirtualPowerInterface(metaclass=ABCMeta):
 class _PowerTelemetry:
     """Shared telemetry for the reference power drivers (JEP-0013 Phase 4)."""
 
-    if TYPE_CHECKING:
-        # Provided by Driver, which every class using this mixin also inherits.
-        # Declared here so the mixin type-checks on its own.
-        metrics: DriverMetrics
-
-        def emit_event(
-            self,
-            message: str,
-            *,
-            operation: str | None = None,
-            result: str | None = None,
-            fields: dict[str, Any] | None = None,
-            severity: str | int = "info",
-            event: str | None = None,
-        ) -> None: ...
-
-    def _reading_handles(self) -> dict[str, Any]:
-        """Return the reading instruments.
-
-        Declaring here makes a conflicting definition or an invalid name fail
-        before any reading is recorded.
-        """
-        metrics = self.metrics
-        volts = metrics.histogram(
-            "reading_volts",
-            "Voltage of the power reading",
-            buckets=(0.0, 1.0, 3.3, 5.0, 12.0, 24.0),
-        )
-        amps = metrics.histogram(
-            "reading_amps",
-            "Current of the power reading",
-            buckets=(0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0),
-        )
-        return {"volts": volts, "amps": amps}
+    reading_volts = Histogram(
+        "reading_volts",
+        "Voltage of the power reading",
+        buckets=(0.0, 1.0, 3.3, 5.0, 12.0, 24.0),
+    )
+    reading_amps = Histogram(
+        "reading_amps",
+        "Current of the power reading",
+        buckets=(0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0),
+    )
 
     def _record_reading(self, reading: PowerReading) -> None:
-        handles = self._reading_handles()
-        handles["volts"].observe(reading.voltage)
-        handles["amps"].observe(reading.current)
+        self.reading_volts.observe(reading.voltage)
+        self.reading_amps.observe(reading.current)
 
 
 class MockPower(PowerInterface, _PowerTelemetry, Driver):

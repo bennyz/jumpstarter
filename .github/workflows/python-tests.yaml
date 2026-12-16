@@ -80,6 +80,11 @@ jobs:
         with:
           version: ${{ steps.uv.outputs.version }}
           python-version: '3.14'
+      # The check installs every driver package, and two of them build against these.
+      - name: Install libgpiod-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgpiod-dev liblgpio-dev
       - name: Run the driver telemetry check
         run: make -C python driver-telemetry-check
       - name: Run the driver telemetry check tests

@@ -76,7 +76,7 @@ def test_select_registers_no_driver_metric():
     sdwire = _sdwire(FakeDevice())
     sdwire.select(0xF1)
 
-    definitions = {d.name for d in get_registry().driver_catalog()}
+    definitions = {family.name for family in get_registry().collector_registry.collect()}
     assert not any(
         name.startswith(
             ("jumpstarter_driver_sdwire_operations", "jumpstarter_driver_sdwire_operation_seconds")

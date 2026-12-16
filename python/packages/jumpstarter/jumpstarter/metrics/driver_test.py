@@ -1,356 +1,283 @@
-"""Driver-facing metrics API tests (JEP-0013 Phase 4)."""
+"""Class-level driver metric declarations (JEP-0013 Phase 4)."""
 
 from __future__ import annotations
 
+import itertools
 import logging
+import threading
+from dataclasses import dataclass
+from typing import Any
 
 import pytest
 import structlog
 
-from jumpstarter.metrics import DriverMetrics, get_registry
+from jumpstarter.metrics import Counter, Gauge, Histogram
 from jumpstarter.metrics._testing import reset_registry_for_tests
-from jumpstarter.metrics.definitions import MetricConflictError
-from jumpstarter.metrics.families import scrape_response_from_registry
-from jumpstarter.metrics.registry import MetricsRegistry
+from jumpstarter.metrics.driver import declared_metrics
 
 CORE_FAMILIES = 5
+_serial = itertools.count()
 
 
-@pytest.fixture()
-def metrics(fresh_registry) -> DriverMetrics:
-    return DriverMetrics(
-        namespace="fake",
-        driver_type=lambda: "power",
-        logger=logging.getLogger("test.driver.metrics"),
-        exporter_default="fallback",
-        package="jumpstarter-test",
-        source="test:fake",
-    )
+class FakeDriver:
+    """What a declaration needs from a driver: a category, a name and a logger."""
+
+    driver_type = "power"
+    name = "fallback"
+    logger = logging.getLogger("test.driver.metrics")
 
 
-def _family(registry, name: str):
-    return {family.name: family for family in scrape_response_from_registry(registry).families}[name]
+class Package:
+    """A driver package for the classes of one test.
+
+    A declaration lasts as long as the process, like the class that makes it,
+    so tests that declare one name in different ways use different packages.
+    """
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.module = f"jumpstarter_driver_{name}.driver"
+
+    def declare(self, **attributes) -> Any:
+        """A driver class in this package with the given class attributes."""
+        return type("Fake", (FakeDriver,), {"__module__": self.module, **attributes})
+
+    def series(self, name: str) -> str:
+        return f"jumpstarter_driver_{self.name}_{name}"
+
+
+@pytest.fixture
+def package() -> Package:
+    return Package(f"fake{next(_serial)}")
 
 
 def _sample(registry, series: str, **labels):
     for family in registry.collector_registry.collect():
         for sample in family.samples:
-            if sample.name != series:
-                continue
-            if all(sample.labels.get(key) == value for key, value in labels.items()):
+            if sample.name == series and all(sample.labels.get(key) == value for key, value in labels.items()):
                 return sample
     return None
 
 
-# -- naming and validation -------------------------------------------------
+# -- declaration ----------------------------------------------------------
 
 
-def test_counter_gets_total_suffix_in_catalog_and_scrape(metrics, fresh_registry):
-    metrics.counter("cycles", "Cycles").inc()
+def test_counter_is_named_after_the_package_and_gets_total(fresh_registry):
+    cls = Package("naming").declare(cycles=Counter("cycles", "Cycles"))
 
-    definition = fresh_registry.driver_catalog()[0]
-    assert definition.name == "jumpstarter_driver_fake_cycles_total"
-    assert definition.short_name == "cycles"
-    assert definition.type == "counter"
+    cls().cycles.inc()
 
-    # The encoder name and the catalog name agree (D12).
-    assert _family(fresh_registry, "jumpstarter_driver_fake_cycles_total").name == definition.name
-    assert _sample(fresh_registry, "jumpstarter_driver_fake_cycles_total", exporter="fallback")
+    assert cls.cycles.definition.name == "jumpstarter_driver_naming_cycles_total"
+    assert cls.cycles.definition.source == "jumpstarter_driver_naming.driver:Fake.cycles"
+    sample = _sample(fresh_registry, "jumpstarter_driver_naming_cycles_total")
+    assert sample.labels == {"exporter": "fallback", "driver_type": "power"}
+    assert sample.value == 1.0
 
 
-def test_histogram_keeps_base_name(metrics, fresh_registry):
-    metrics.histogram("settle_seconds", "Settle", buckets=(1, 2)).observe(1.5)
+def test_histogram_uses_declared_buckets(fresh_registry, package):
+    cls = package.declare(settle=Histogram("settle_seconds", "Settle", buckets=(1, 2)))
 
-    assert fresh_registry.driver_catalog()[0].name == "jumpstarter_driver_fake_settle_seconds"
-    assert _sample(fresh_registry, "jumpstarter_driver_fake_settle_seconds_bucket", le="2.0")
+    cls().settle.observe(1.5)
+
+    assert cls.settle.definition.buckets == (1.0, 2.0)
+    assert _sample(fresh_registry, package.series("settle_seconds_bucket"), le="2.0").value == 1.0
+
+
+def test_gauge_sets_and_increments(fresh_registry, package):
+    driver = package.declare(active=Gauge("active", "Active"))()
+
+    driver.active.set(3)
+    driver.active.inc()
+    driver.active.inc(-2)
+
+    assert _sample(fresh_registry, package.series("active")).value == 2.0
+
+
+@pytest.mark.parametrize("name", ["", "Bad", "has space", "1st", "cycles_total", "settle_bucket"])
+def test_invalid_names_fail_at_class_creation(name, package):
+    with pytest.raises(ValueError, match=r"Fake\.metric"):
+        package.declare(metric=Counter(name, "Help"))
+
+
+@pytest.mark.parametrize("labels", [("exporter",), ("driver_type",), ("bad-label",), ("result", "result"), ("le",)])
+def test_invalid_labels_fail_at_class_creation(labels, package):
+    with pytest.raises(ValueError):
+        package.declare(metric=Histogram("metric", "Help", labels=labels))
+
+
+def test_unsorted_buckets_fail_at_class_creation(package):
+    with pytest.raises(ValueError, match="sorted"):
+        package.declare(metric=Histogram("metric", "Help", buckets=(2, 1)))
 
 
 @pytest.mark.parametrize(
-    "name",
-    ["", "bad name", "cycles_total", "x_bucket", "x_sum", "x_count", "_created"],
+    ("second", "message"),
+    [
+        (Gauge("metric", "Help"), r"type was 'histogram', now 'gauge'"),
+        (Histogram("metric", "Other", buckets=(1.0,)), r"help was 'Help', now 'Other'"),
+        (Histogram("metric", "Help", labels=("result",), buckets=(1.0,)), r"labels was \(\), now \('result',\)"),
+        (Histogram("metric", "Help", buckets=(2.0,)), r"buckets was \(1\.0,\), now \(2\.0,\)"),
+    ],
 )
-def test_invalid_short_names_raise(metrics, name):
-    with pytest.raises(ValueError):
-        metrics.counter(name, "Help")
+def test_conflicting_declaration_names_the_field_and_the_first_class(second, message, package):
+    package.declare(metric=Histogram("metric", "Help", buckets=(1.0,)))
+
+    with pytest.raises(ValueError, match=message) as raised:
+        package.declare(other=second)
+
+    assert "Fake.other" in str(raised.value)
+    assert f"first declared at {package.module}:Fake.metric" in str(raised.value)
 
 
-@pytest.mark.parametrize("labels", [("exporter",), ("driver_type",), ("bad-name",), ("a", "a")])
-def test_invalid_label_declarations_raise(metrics, labels):
-    with pytest.raises(ValueError):
-        metrics.counter("cycles", "Cycles", labels=labels)
+def test_counter_and_gauge_cannot_share_a_name(package):
+    package.declare(metric=Counter("metric", "Help"))
+
+    with pytest.raises(ValueError, match="type was 'counter', now 'gauge'"):
+        package.declare(metric=Gauge("metric", "Help"))
 
 
-def test_namespace_is_sanitized(fresh_registry):
-    handle = DriverMetrics(
-        namespace="Jumpstarter-Driver.Power",
-        driver_type=lambda: "power",
-        logger=logging.getLogger("test.driver.metrics"),
-    )
-    handle.counter("cycles", "Cycles")
-    assert fresh_registry.driver_catalog()[0].namespace == "jumpstarter_driver_power"
+def test_identical_declarations_share_one_family(fresh_registry, package):
+    first = package.declare(cycles=Counter("cycles", "Cycles"))()
+    second = package.declare(cycles=Counter("cycles", "Cycles"))()
+
+    first.cycles.inc()
+    second.cycles.inc()
+
+    assert _sample(fresh_registry, package.series("cycles_total")).value == 2.0
 
 
-# -- idempotence and conflicts --------------------------------------------
+def test_declaring_registers_nothing(fresh_registry, package):
+    package.declare(cycles=Counter("cycles", "Cycles"))()
+
+    assert len(list(fresh_registry.collector_registry.collect())) == CORE_FAMILIES
 
 
-def test_gauge_increments_and_decrements(metrics, fresh_registry):
-    gauge = metrics.gauge("active", "Active things")
-    gauge.inc()
-    gauge.inc(2)
-    gauge.inc(-1)
+def test_declared_metrics_lists_every_declaration(package):
+    package.declare(cycles=Counter("cycles", "Cycles"), active=Gauge("active", "Active"))
 
-    sample = _sample(fresh_registry, "jumpstarter_driver_fake_active", exporter="fallback")
-    assert sample is not None
-    assert sample.value == 2
-
-
-def test_registry_reset_invalidates_the_declaration_memo(metrics, fresh_registry):
-    """After a registry reset, conflicting re-declarations must still fail.
-
-    The handle declared above belongs to the old registry; the new registry
-    must register the conflicting family instead of returning the stale
-    cached handle.
-    """
-    metrics.counter("cycles", "Cycles", labels=("result",)).inc()
-    from jumpstarter.metrics.definitions import MetricConflictError
-
-    fresh_registry.reset_driver_instruments()
-    # Another handle now registers a conflicting family in the registry
-    # released by the reset. Declaration handles must not shadow it.
-    second = DriverMetrics(
-        namespace="fake",
-        driver_type=lambda: "power",
-        logger=logging.getLogger("test.driver.metrics"),
-        exporter_default="fallback",
-    )
-    second.counter("cycles", "Different help", labels=("result",)).inc()
-    with pytest.raises(MetricConflictError):
-        metrics.counter("cycles", "Cycles", labels=("result",))
-
-
-def test_reset_invalidates_bound_handles_too(metrics, fresh_registry):
-    """After a reset, re-declared bound handles bind to the fresh instrument.
-
-    The pre-reset handle targeted the unregistered instrument; the new handle
-    returned for the same family must be a fresh handle and record into the
-    current registry.
-    """
-    old_handle = metrics.gauge("g", "Gauge", labels=("k",)).labels(k="old")
-    fresh_registry.reset_driver_instruments()
-
-    new_handle = metrics.gauge("g", "Gauge", labels=("k",)).labels(k="old")
-    assert new_handle is not old_handle
-
-
-def test_reset_allows_redeclaring_a_family(metrics, fresh_registry):
-    metrics.counter("cycles", "Cycles").inc()
-    fresh_registry.reset_driver_instruments()
-
-    again = metrics.counter("cycles", "Cycles")
-    again.inc()
-
-    sample = _sample(fresh_registry, "jumpstarter_driver_fake_cycles_total", exporter="fallback")
-    assert sample is not None
-    assert sample.value == 1
-
-
-def test_repeated_declaration_returns_same_handle(metrics, fresh_registry):
-    first = metrics.counter("cycles", "Cycles")
-    second = metrics.counter("cycles", "Cycles")
-
-    assert first is second
-    assert len(fresh_registry.driver_catalog()) == 1
-
-
-def test_conflicting_type_names_the_field(metrics):
-    metrics.histogram("h", "Help")
-    with pytest.raises(MetricConflictError, match=r"type was 'histogram', now 'gauge'"):
-        metrics.gauge("h", "Help")
-
-
-def test_conflicting_help_names_the_field(metrics):
-    metrics.counter("h", "Help")
-    with pytest.raises(MetricConflictError, match=r"help was 'Help', now 'Other'"):
-        metrics.counter("h", "Other")
-
-
-def test_conflicting_labels_names_the_field(metrics):
-    metrics.counter("h", "Help")
-    with pytest.raises(MetricConflictError, match=r"labels was \(\), now \('result',\)"):
-        metrics.counter("h", "Help", labels=("result",))
-
-
-def test_conflicting_buckets_names_the_field(metrics):
-    metrics.histogram("h", "Help", buckets=(1.0,))
-    with pytest.raises(MetricConflictError, match=r"buckets was \(1\.0,\), now \(2\.0,\)"):
-        metrics.histogram("h", "Help", buckets=(2.0,))
-
-
-# -- labels ---------------------------------------------------------------
-
-
-def test_exporter_label_is_reserved(metrics):
-    with pytest.raises(ValueError):
-        metrics.counter("cycles", "Cycles").labels(exporter="someone-else")
-
-
-def test_undeclared_label_is_rejected(metrics):
-    with pytest.raises(ValueError):
-        metrics.counter("cycles", "Cycles").labels(result="success")
-
-
-def test_driver_type_label_is_not_a_counter_kwarg(metrics, fresh_registry):
-    with pytest.raises(ValueError, match="driver_type"):
-        metrics.counter("ops", "Ops").labels(driver_type="storage").inc()
-
-
-def test_driver_type_context_manager(metrics, fresh_registry):
-    handle = metrics.counter("ops", "Ops")
-    with metrics.driver_type("storage"):
-        handle.inc()
-    handle.inc()
-
-    assert (
-        _sample(
-            fresh_registry,
-            "jumpstarter_driver_fake_ops_total",
-            driver_type="storage",
-            exporter="fallback",
-        )
-        is not None
-    )
-    values = [
-        sample.value
-        for family in fresh_registry.collector_registry.collect()
-        for sample in family.samples
-        if sample.name == "jumpstarter_driver_fake_ops_total"
+    assert [definition.name for definition in declared_metrics() if definition.namespace == package.name] == [
+        package.series("active"),
+        package.series("cycles_total"),
     ]
-    assert sorted(values) == [1.0, 1.0]
 
 
-# -- record-time exporter (D11) -------------------------------------------
+def test_an_annotated_declaration_fails_when_the_driver_is_created():
+    @dataclass(kw_only=True)
+    class Annotated(FakeDriver):
+        annotated: Counter = Counter("annotated", "Annotated")  # noqa: RUF009 - the mistake under test
+
+    with pytest.raises(AttributeError, match=r"Annotated\.annotated is a metric declaration"):
+        Annotated()
 
 
-def test_exporter_is_resolved_at_record_time(metrics, fresh_registry):
-    handle = metrics.counter("late", "Late")
+# -- recording ------------------------------------------------------------
+
+
+def test_a_handle_has_only_the_verbs_of_its_type(package):
+    driver = package.declare(cycles=Counter("cycles", "Cycles"), settle=Histogram("settle", "Settle"))()
+
+    with pytest.raises(AttributeError):
+        driver.cycles.observe(1)
+    with pytest.raises(AttributeError):
+        driver.settle.inc()
+
+
+def test_declared_labels_are_bound_by_name(fresh_registry, package):
+    driver = package.declare(cycles=Counter("cycles", "Cycles", labels=("result", "mode")))()
+
+    driver.cycles.labels(result="success").labels(mode="fast").inc()
+
+    assert _sample(fresh_registry, package.series("cycles_total"), result="success", mode="fast") is not None
+
+
+def test_wrong_label_names_raise_at_the_call(fresh_registry, package):
+    driver = package.declare(cycles=Counter("cycles", "Cycles", labels=("result",)))()
+
+    with pytest.raises(ValueError, match="Incorrect label names"):
+        driver.cycles.inc()
+    with pytest.raises(ValueError, match="Incorrect label names"):
+        driver.cycles.labels(outcome="success").inc()
+
+
+@pytest.mark.parametrize("label", ["exporter", "driver_type", "result"])
+def test_a_label_cannot_be_set_twice(label, package):
+    handle = package.declare(cycles=Counter("cycles", "Cycles", labels=("result",)))().cycles.labels(result="success")
+
+    with pytest.raises(ValueError, match="already set"):
+        handle.labels(**{label: "other"})
+
+
+def test_driver_type_comes_from_the_class_of_the_instance(fresh_registry, package):
+    cls = package.declare(cycles=Counter("cycles", "Cycles"))
+    storage = type("Storage", (cls,), {"driver_type": "storage"})
+
+    cls().cycles.inc()
+    storage().cycles.inc()
+
+    assert _sample(fresh_registry, package.series("cycles_total"), driver_type="power") is not None
+    assert _sample(fresh_registry, package.series("cycles_total"), driver_type="storage") is not None
+
+
+def test_exporter_is_resolved_when_the_sample_is_recorded(fresh_registry, package):
+    handle = package.declare(cycles=Counter("cycles", "Cycles"))().cycles
+
     handle.inc()
     with structlog.contextvars.bound_contextvars(exporter="lab-01"):
         handle.inc()
 
-    assert _sample(fresh_registry, "jumpstarter_driver_fake_late_total", exporter="fallback") is not None
-    assert _sample(fresh_registry, "jumpstarter_driver_fake_late_total", exporter="lab-01") is not None
+    assert _sample(fresh_registry, package.series("cycles_total"), exporter="fallback") is not None
+    assert _sample(fresh_registry, package.series("cycles_total"), exporter="lab-01") is not None
 
 
-# -- registry reset (A3/T4) -----------------------------------------------
-
-
-def test_held_handle_records_into_the_current_registry(metrics, fresh_registry):
-    handle = metrics.counter("cycles", "Cycles")
+def test_a_held_handle_records_into_the_current_registry(fresh_registry, package):
+    handle = package.declare(cycles=Counter("cycles", "Cycles"))().cycles
     handle.inc()
 
-    reset_registry_for_tests()
+    replacement = reset_registry_for_tests()
     handle.inc()
 
-    assert _sample(get_registry(), "jumpstarter_driver_fake_cycles_total", exporter="fallback") is not None
-    assert _sample(get_registry(), "jumpstarter_driver_fake_cycles_total").value == 1.0
+    assert _sample(replacement, package.series("cycles_total")).value == 1.0
 
 
-# -- cardinality (FR-6) ---------------------------------------------------
+def test_a_rejected_value_is_logged_and_does_not_raise(fresh_registry, caplog, package):
+    driver = package.declare(cycles=Counter("cycles", "Cycles"))()
+
+    with caplog.at_level(logging.WARNING, logger="test.driver.metrics"):
+        driver.cycles.inc(-1)
+
+    assert [record.message for record in caplog.records] == ["Failed to record driver metric"]
+    assert caplog.records[0].metric == package.series("cycles_total")
 
 
-def test_invalid_label_value_becomes_other_and_warns_once(metrics, caplog):
-    caplog.set_level(logging.WARNING, logger="test.driver.metrics")
-    first = metrics.counter("bad", "Bad", labels=("device",))
-    second = DriverMetrics(
-        namespace="fake",
-        driver_type=lambda: "power",
-        logger=logging.getLogger("test.driver.metrics"),
-        exporter_default="fallback",
-    ).counter("bad", "Bad", labels=("device",))
+def test_counter_and_histogram_carry_the_lease_exemplar(fresh_registry, package):
+    driver = package.declare(cycles=Counter("cycles", "Cycles"), settle=Histogram("settle", "Settle", buckets=(1.0,)))()
 
-    first.labels(device="/dev/ttyUSB0").inc()
-    second.labels(device="/dev/ttyUSB1").inc()
+    with structlog.contextvars.bound_contextvars(client="alice", lease_id="lease-1"):
+        driver.cycles.inc()
+        driver.settle.observe(0.5)
 
-    sample = _sample(get_registry(), "jumpstarter_driver_fake_bad_total")
-    assert sample.labels["device"] == "other"
-    assert sample.value == 2.0
-    warnings = [r for r in caplog.records if "Invalid driver metric label value" in r.message]
-    assert len(warnings) == 1
+    expected = {"client": "alice", "lease_id": "lease-1"}
+    assert _sample(fresh_registry, package.series("cycles_total")).exemplar.labels == expected
+    assert _sample(fresh_registry, package.series("settle_bucket"), le="1.0").exemplar.labels == expected
 
 
-def test_allowed_value_characters_pass(metrics, fresh_registry):
-    metrics.counter("ok", "Ok", labels=("mode",)).labels(mode="a-b_c.d:1").inc()
-    assert _sample(fresh_registry, "jumpstarter_driver_fake_ok_total", mode="a-b_c.d:1") is not None
+def test_concurrent_first_samples_create_one_family(fresh_registry, package):
+    driver = package.declare(cycles=Counter("cycles", "Cycles"))()
+    barrier = threading.Barrier(8)
+    failures: list[BaseException] = []
 
+    def record() -> None:
+        barrier.wait()
+        try:
+            driver.cycles.inc()
+        except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+            failures.append(exc)
 
-# -- failure isolation and cost ------------------------------------------
+    threads = [threading.Thread(target=record) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
 
-
-def test_recording_failure_is_isolated(metrics, caplog, monkeypatch):
-    caplog.set_level(logging.WARNING, logger="test.driver.metrics")
-    handle = metrics.counter("boom", "Boom")
-
-    def _boom(self):
-        raise RuntimeError("registry exploded")
-
-    monkeypatch.setattr(type(handle), "_child", _boom)
-
-    handle.inc()
-    handle.inc()
-
-    warnings = [r for r in caplog.records if "Failed to record driver metric" in r.message]
-    assert len(warnings) == 1
-
-
-def test_unused_driver_registers_no_families(fresh_registry):
-    DriverMetrics(namespace="fake", driver_type=lambda: "power", logger=logging.getLogger("x"))
-    assert len(list(fresh_registry.collector_registry.collect())) == CORE_FAMILIES
-
-
-def test_record_path_does_not_register(metrics, monkeypatch):
-    calls: list[str] = []
-    original = MetricsRegistry.register_driver_metric
-
-    def spy(self, definition, factory):
-        calls.append(definition.name)
-        return original(self, definition, factory)
-
-    monkeypatch.setattr(MetricsRegistry, "register_driver_metric", spy)
-
-    handle = metrics.counter("cycles", "Cycles")
-    handle.inc()
-    handle.labels().inc()
-
-    assert calls == ["jumpstarter_driver_fake_cycles_total"]
-
-
-# -- exemplars (FR-7) -----------------------------------------------------
-
-
-def test_default_exemplar_comes_from_context(metrics):
-    with structlog.contextvars.bound_contextvars(lease_id="lease-1", client="ci-bot"):
-        metrics.counter("op", "Op").inc()
-
-    family = _family(get_registry(), "jumpstarter_driver_fake_op_total")
-    exemplar = {lp.name: lp.value for lp in family.samples[0].exemplar.labels}
-    assert exemplar["lease_id"] == "lease-1"
-    assert exemplar["client"] == "ci-bot"
-
-
-def test_explicit_exemplar_wins(metrics):
-    with structlog.contextvars.bound_contextvars(lease_id="lease-1"):
-        metrics.counter("op", "Op").inc(exemplar={"lease_id": "explicit"})
-
-    family = _family(get_registry(), "jumpstarter_driver_fake_op_total")
-    exemplar = {lp.name: lp.value for lp in family.samples[0].exemplar.labels}
-    assert exemplar["lease_id"] == "explicit"
-
-
-def test_histogram_exemplar_survives_on_bucket(metrics):
-    with structlog.contextvars.bound_contextvars(lease_id="lease-1"):
-        metrics.histogram("settle", "Settle").observe(0.5)
-
-    family = _family(get_registry(), "jumpstarter_driver_fake_settle")
-    buckets = [s for s in family.samples if s.name.endswith("_bucket") and s.HasField("exemplar")]
-    assert buckets
-    assert {lp.name: lp.value for lp in buckets[0].exemplar.labels}["lease_id"] == "lease-1"
+    assert failures == []
+    assert _sample(fresh_registry, package.series("cycles_total")).value == 8.0

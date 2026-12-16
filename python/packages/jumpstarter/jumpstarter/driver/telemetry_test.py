@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import ast
-import asyncio  # noqa: TID251
 import logging
 import pathlib
 from collections import deque
 
-import anyio
 import pytest
 import structlog
 
@@ -16,12 +14,13 @@ import jumpstarter.metrics
 from jumpstarter.common import LogSource
 from jumpstarter.driver import Driver
 from jumpstarter.exporter.logging import LogHandler
-from jumpstarter.metrics import get_registry
+from jumpstarter.metrics import Counter, get_registry
 
 
 class FakeDriver(Driver):
     driver_type = "power"
-    metrics_namespace = "fake"
+
+    ops = Counter("ops", "Ops")
 
     @classmethod
     def client(cls) -> str:
@@ -58,58 +57,14 @@ def _sample(series: str, **labels):
 # -- attribution ----------------------------------------------------------
 
 
-def test_metric_and_event_agree(driver, captured):
-    """DriverCall records the operation metric *after* the method returns.
+def test_metric_event_and_operation_agree(driver, captured):
+    driver.ops.inc()
+    driver.emit_event("read done", operation="read", result="success")
+    driver._record_operation_metrics(operation="read", result="success", duration_seconds=0.01)
 
-    If the override exits before the method returns (or is never set), the
-    operation metric carries the class category; here the block wraps both
-    recorders so all three series agree on the override.
-    """
-    with driver.metrics.driver_type("storage"):
-        driver.metrics.counter("ops", "Ops").inc()
-        driver.emit_event("read done", operation="read", result="success")
-        driver._record_operation_metrics(
-            operation="read", result="success", duration_seconds=0.01
-        )
-
-    assert _sample("jumpstarter_driver_fake_ops_total", driver_type="storage") is not None
-    event = captured[-1]
-    assert event.driver_type == "storage"
-    assert _sample(
-        "jumpstarter_operations_total", operation="read", driver_type="storage"
-    ) is not None
-
-
-def test_context_does_not_leak_across_tasks(driver):
-    async def record(category: str) -> None:
-        with driver.metrics.driver_type(category):
-            await asyncio.sleep(0)
-            driver.metrics.counter("ops", "Ops").inc()
-
-    async def run() -> None:
-        async with anyio.create_task_group() as task_group:
-            task_group.start_soon(record, "storage")
-            task_group.start_soon(record, "network")
-
-    asyncio.run(run())
-
-    for category in ("storage", "network"):
-        assert _sample("jumpstarter_driver_fake_ops_total", driver_type=category) is not None
-
-
-def test_stream_bytes_use_the_declared_type_not_the_context(driver):
-    with driver.metrics.driver_type("storage"):
-        get_registry().add_stream_bytes(
-            exporter="fake-1",
-            driver_type=driver.driver_type,
-            direction="tx",
-            nbytes=4,
-        )
-
-    # Documented limitation: the session passes the class attribute, so a
-    # metrics context block does not re-attribute stream bytes.
-    assert _sample("jumpstarter_stream_bytes_total", driver_type="power", direction="tx") is not None
-    assert _sample("jumpstarter_stream_bytes_total", driver_type="storage") is None
+    assert _sample("jumpstarter_driver_jumpstarter_ops_total", driver_type="power", exporter="fake-1") is not None
+    assert captured[-1].driver_type == "power"
+    assert _sample("jumpstarter_operations_total", operation="read", driver_type="power") is not None
 
 
 def test_metrics_package_does_not_import_the_driver_package():

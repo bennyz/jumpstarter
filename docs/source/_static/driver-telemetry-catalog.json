@@ -108,7 +108,7 @@
         10.0
       ],
       "package": "jumpstarter-driver-power",
-      "source": "jumpstarter-driver-power:reading_amps"
+      "source": "jumpstarter_driver_power.driver:_PowerTelemetry.reading_amps"
     },
     {
       "name": "jumpstarter_driver_power_reading_volts",
@@ -126,7 +126,7 @@
         24.0
       ],
       "package": "jumpstarter-driver-power",
-      "source": "jumpstarter-driver-power:reading_volts"
+      "source": "jumpstarter_driver_power.driver:_PowerTelemetry.reading_volts"
     }
   ]
 }

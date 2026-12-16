@@ -1,9 +1,10 @@
 """Workspace driver-telemetry check (JEP-0013 Phase 4).
 
-Discovers driver packages on disk and parses them with ``ast`` — no imports, so
-optional native dependencies and the isolated core test environment do not
-matter. Enforces the ``driver_type`` baseline and documented set, builds and
-diffs the metric catalog, and asserts the docs contract.
+Imports every module of every workspace driver package and reads the loaded
+classes, so it sees what an exporter sees: an inherited ``driver_type`` and the
+metrics declared as class attributes. It needs the whole workspace installed
+(``make sync``). Enforces the ``driver_type`` baseline and documented set, builds
+and diffs the metric catalog, and asserts the docs contract.
 
 Run ``make driver-telemetry-check`` from ``python/``; set ``UPDATE_CATALOG=1`` to
 rewrite the catalog.
@@ -11,14 +12,16 @@ rewrite the catalog.
 
 from __future__ import annotations
 
-import ast
+import importlib
 import json
 import os
-import re
-from dataclasses import dataclass
+import pkgutil
 from pathlib import Path
 
-from jumpstarter.metrics.definitions import MetricDefinition, driver_metric_name
+from jumpstarter.driver import Driver
+from jumpstarter.metrics.definitions import MetricDefinition
+from jumpstarter.metrics.driver import declared_metrics
+from jumpstarter.metrics.registry import MetricsRegistry
 
 DOCUMENTED_DRIVER_TYPES = (
     "automotive",
@@ -35,8 +38,6 @@ DOCUMENTED_DRIVER_TYPES = (
     "wireless",
 )
 
-METRIC_TYPES = ("counter", "histogram", "gauge")
-
 _CATALOG_RELATIVE = Path("docs/source/_static/driver-telemetry-catalog.json")
 _DOCS_RELATIVE = Path("docs/source/getting-started/guides/driver-telemetry.md")
 _BASELINE_RELATIVE = Path("python/scripts/_driver_type_baseline.txt")
@@ -51,23 +52,6 @@ _DOC_REQUIRED = (
 )
 
 
-@dataclass(frozen=True, slots=True)
-class DriverPackage:
-    slug: str
-    path: Path
-
-
-@dataclass(frozen=True, slots=True)
-class DeclaredMetric:
-    package: str
-    namespace: str
-    metric_type: str
-    short_name: str
-    help: str
-    labels: tuple[str, ...]
-    buckets: tuple[float, ...] | None
-
-
 def repo_root(start: Path | None = None) -> Path:
     """Walk up from ``start`` until the repository markers are found."""
     current = (start or Path(__file__)).resolve()
@@ -77,177 +61,72 @@ def repo_root(start: Path | None = None) -> Path:
     raise RuntimeError("could not locate the repository root")
 
 
-def discover_packages(repo: Path) -> list[DriverPackage]:
-    packages_dir = repo / "python" / "packages"
-    packages = []
-    for path in sorted(packages_dir.glob("jumpstarter-driver-*")):
-        if (path / "pyproject.toml").is_file():
-            packages.append(DriverPackage(slug=path.name.removeprefix("jumpstarter-driver-"), path=path))
-    return packages
-
-
-def _is_test_file(path: Path, package_root: Path) -> bool:
-    if path.name.endswith("_test.py") or path.name == "conftest.py":
-        return True
-    # Only the package's own layout counts: a checkout directory that happens to
-    # be called "tests" must not turn every source file into a test file.
-    return "tests" in path.relative_to(package_root).parts
-
-
-def _python_files(package: DriverPackage) -> list[Path]:
-    return [path for path in package.path.rglob("*.py") if not _is_test_file(path, package.path)]
-
-
-def _literal(node: ast.AST | None):
-    if node is None:
-        return None
-    try:
-        return ast.literal_eval(node)
-    except (ValueError, SyntaxError):
-        return None
-
-
-def _driver_type_from_class(node: ast.ClassDef) -> set[str]:
-    found: set[str] = set()
-    for statement in node.body:
-        if isinstance(statement, ast.Assign):
-            targets = [t.id for t in statement.targets if isinstance(t, ast.Name)]
-            if "driver_type" in targets:
-                value = _literal(statement.value)
-                if isinstance(value, str):
-                    found.add(value)
-        elif (
-            isinstance(statement, ast.AnnAssign)
-            and isinstance(statement.target, ast.Name)
-            and statement.target.id == "driver_type"
-        ):
-            value = _literal(statement.value)
-            if isinstance(value, str):
-                found.add(value)
-    return found
-
-
-def _metrics_aliases(tree: ast.AST) -> set[str]:
-    """Local names assigned from ``self.metrics`` (for example ``metrics = self.metrics``)."""
-    aliases: set[str] = set()
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Assign)
-            and isinstance(node.value, ast.Attribute)
-            and node.value.attr == "metrics"
-            and isinstance(node.value.value, ast.Name)
-            and node.value.value.id == "self"
-        ):
-            aliases.update(t.id for t in node.targets if isinstance(t, ast.Name))
-    return aliases
-
-
-def _argument(node: ast.Call, index: int, keyword: str) -> ast.AST | None:
-    """The positional argument, or the keyword one when the call names it."""
-    if len(node.args) > index:
-        return node.args[index]
-    for item in node.keywords:
-        if item.arg == keyword:
-            return item.value
-    return None
-
-
-def _metric_from_call(node: ast.Call, package: str, aliases: set[str] | None = None) -> DeclaredMetric | None:
-    if not isinstance(node.func, ast.Attribute) or node.func.attr not in METRIC_TYPES:
-        return None
-    owner = node.func.value
-    if isinstance(owner, ast.Attribute):
-        if owner.attr != "metrics":
-            return None
-    elif isinstance(owner, ast.Name):
-        if owner.id not in (aliases or set()):
-            return None
-    else:
-        return None
-
-    short_name = _literal(_argument(node, 0, "name"))
-    help_text = _literal(_argument(node, 1, "help"))
-    if not isinstance(short_name, str) or not isinstance(help_text, str):
-        return None
-
-    labels, buckets = _metric_keywords(node)
-
-    return DeclaredMetric(
-        package=f"jumpstarter-driver-{package}",
-        namespace=re.sub(r"[^a-z0-9_]", "_", package),
-        metric_type=node.func.attr,
-        short_name=short_name,
-        help=help_text,
-        labels=labels,
-        buckets=buckets,
+def discover_packages(repo: Path) -> list[str]:
+    """Import names of the workspace driver packages."""
+    return sorted(
+        path.name.replace("-", "_")
+        for path in (repo / "python" / "packages").glob("jumpstarter-driver-*")
+        if (path / "pyproject.toml").is_file()
     )
 
 
-def _metric_keywords(node: ast.Call) -> tuple[tuple[str, ...], tuple[float, ...] | None]:
-    labels: tuple[str, ...] = ()
-    buckets: tuple[float, ...] | None = None
-    for keyword in node.keywords:
-        if keyword.arg == "labels":
-            value = _literal(keyword.value)
-            if isinstance(value, (tuple, list)) and all(isinstance(item, str) for item in value):
-                labels = tuple(value)
-        elif keyword.arg == "buckets":
-            value = _literal(keyword.value)
-            if isinstance(value, (tuple, list)) and all(isinstance(item, (int, float)) for item in value):
-                buckets = tuple(float(item) for item in value)
-    return labels, buckets
+def _is_test_module(name: str) -> bool:
+    return any(
+        part in ("conftest", "tests") or part.startswith("test_") or part.endswith("_test")
+        for part in name.split(".")
+    )
 
 
-def scan_package(package: DriverPackage) -> tuple[set[str], list[DeclaredMetric]]:
-    """Return the declared driver types and literal metric declarations."""
-    types: set[str] = set()
-    metrics: list[DeclaredMetric] = []
-    for path in _python_files(package):
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except SyntaxError:  # pragma: no cover - a broken file fails elsewhere
-            continue
-        aliases = _metrics_aliases(tree)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                types |= _driver_type_from_class(node)
-            elif isinstance(node, ast.Call):
-                metric = _metric_from_call(node, package.slug, aliases)
-                if metric is not None:
-                    metrics.append(metric)
-    return types, metrics
+def import_packages(packages: list[str]) -> None:
+    """Import every module of ``packages`` except the tests, so that every driver class is loaded."""
+    for package in packages:
+        root = importlib.import_module(package)
+        for module in pkgutil.walk_packages(root.__path__, f"{package}."):
+            if not _is_test_module(module.name):
+                # Imported here, before walk_packages does: it ignores an ImportError.
+                importlib.import_module(module.name)
+
+
+def class_ref(cls: type) -> str:
+    return f"{cls.__module__}:{cls.__qualname__}"
+
+
+def _subclasses(cls: type) -> set[type]:
+    found = set()
+    for subclass in cls.__subclasses__():
+        found |= {subclass, *_subclasses(subclass)}
+    return found
+
+
+def driver_classes(packages: list[str]) -> list[type[Driver]]:
+    """The loaded ``Driver`` subclasses defined in ``packages``."""
+    return sorted(
+        (cls for cls in _subclasses(Driver) if cls.__module__.partition(".")[0] in packages),
+        key=class_ref,
+    )
 
 
 def read_baseline(repo: Path) -> set[str]:
-    path = repo / _BASELINE_RELATIVE
-    entries: set[str] = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        entries.add(line)
-    return entries
+    lines = (repo / _BASELINE_RELATIVE).read_text(encoding="utf-8").splitlines()
+    return {line.strip() for line in lines if line.strip() and not line.startswith("#")}
 
 
-def check_guard(packages: list[DriverPackage], baseline: set[str]) -> list[str]:
-    errors: list[str] = []
-    documented = set(DOCUMENTED_DRIVER_TYPES)
-    for package in packages:
-        types, _ = scan_package(package)
-        if not types:
-            if package.slug not in baseline:
-                errors.append(f"{package.slug}: no driver_type and not listed in the baseline")
-            continue
-        if package.slug in baseline:
-            errors.append(
-                f"{package.slug}: stale baseline entry (declares {sorted(types)}); remove the line"
-            )
-        unknown = types - documented
-        if unknown:
-            errors.append(
-                f"{package.slug}: undocumented driver_type {sorted(unknown)}; "
-                f"documented set: {list(DOCUMENTED_DRIVER_TYPES)}"
-            )
+def check_guard(classes: list[type[Driver]], baseline: set[str]) -> list[str]:
+    uncategorised = {class_ref(cls) for cls in classes if cls.driver_type == "other"}
+    errors = [
+        f"{ref}: driver_type is 'other'; set a category or add the class to the baseline"
+        for ref in sorted(uncategorised - baseline)
+    ]
+    errors += [
+        f"{ref}: stale baseline entry (the class has a category or no longer exists); remove the line"
+        for ref in sorted(baseline - uncategorised)
+    ]
+    errors += [
+        f"{class_ref(cls)}: undocumented driver_type {cls.driver_type!r}; "
+        f"documented set: {list(DOCUMENTED_DRIVER_TYPES)}"
+        for cls in classes
+        if cls.driver_type not in (*DOCUMENTED_DRIVER_TYPES, "other")
+    ]
     return errors
 
 
@@ -265,27 +144,10 @@ def _definition_row(definition: MetricDefinition) -> dict:
     }
 
 
-def build_catalog(repo: Path, packages: list[DriverPackage]) -> list[dict]:
-    from jumpstarter.metrics.registry import MetricsRegistry
-
-    rows = [_definition_row(definition) for definition in MetricsRegistry().core_catalog()]
-    for package in packages:
-        _, metrics = scan_package(package)
-        for metric in metrics:
-            rows.append(
-                {
-                    "name": driver_metric_name(metric.namespace, metric.short_name, metric.metric_type),
-                    "short_name": metric.short_name,
-                    "namespace": metric.namespace,
-                    "type": metric.metric_type,
-                    "help": metric.help,
-                    "labels": list(metric.labels),
-                    "buckets": list(metric.buckets) if metric.buckets is not None else None,
-                    "package": metric.package,
-                    "source": f"{metric.package}:{metric.short_name}",
-                }
-            )
-    return sorted(rows, key=lambda row: (row["package"], row["name"]))
+def build_catalog() -> list[dict]:
+    """The core families plus every driver metric declared by the imported packages."""
+    definitions = [*MetricsRegistry().core_catalog(), *declared_metrics()]
+    return sorted((_definition_row(d) for d in definitions), key=lambda row: (row["package"], row["name"]))
 
 
 def check_catalog(path: Path, rows: list[dict]) -> list[str]:
@@ -338,13 +200,14 @@ def main(repo: Path | None = None, update: bool | None = None) -> int:
     update = os.environ.get("UPDATE_CATALOG") == "1" if update is None else update
 
     packages = discover_packages(repo)
-    baseline = read_baseline(repo)
-    rows = build_catalog(repo, packages)
+    import_packages(packages)
+    classes = driver_classes(packages)
+    rows = build_catalog()
 
     errors: list[str] = []
     if not packages:
         errors.append("no jumpstarter-driver-* packages discovered")
-    errors += check_guard(packages, baseline)
+    errors += check_guard(classes, read_baseline(repo))
     errors += check_docs(repo)
 
     catalog_path = repo / _CATALOG_RELATIVE
@@ -360,5 +223,8 @@ def main(repo: Path | None = None, update: bool | None = None) -> int:
             print(f"  - {error}")
         return 1
 
-    print(f"driver telemetry check passed ({len(packages)} packages, {len(rows)} catalog rows)")
+    print(
+        f"driver telemetry check passed "
+        f"({len(packages)} packages, {len(classes)} driver classes, {len(rows)} catalog rows)"
+    )
     return 0

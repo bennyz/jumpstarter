@@ -44,7 +44,6 @@ from jumpstarter.common.streams import (
 from jumpstarter.common.telemetry_event import bounded_structured_fields
 from jumpstarter.config.env import JMP_DISABLE_COMPRESSION
 from jumpstarter.exporter.logging import get_logger
-from jumpstarter.metrics.driver import DriverMetrics, current_driver_type_override
 from jumpstarter.metrics.registry import (
     ErrorType,
     OperationResult,
@@ -128,9 +127,6 @@ class Driver(
     driver_type: ClassVar[str] = "other"
     """Driver category for observability (e.g. power, storage, network, serial, console, video, composite)."""
 
-    metrics_namespace: ClassVar[str | None] = None
-    """Metric namespace override; defaults to the driver package slug."""
-
     children: dict[str, Driver] = field(default_factory=dict)
 
     resources: dict[UUID, Any] = field(default_factory=dict, init=False)
@@ -158,45 +154,6 @@ class Driver(
         self.logger.addFilter(self._logger_filter)
         self.logger.setLevel(self.log_level if self.log_level is not None else "INFO")
 
-    def _resolve_driver_type(self) -> str:
-        """Driver category for this observation.
-
-        A ``DriverMetrics.driver_type(...)`` block wins over the class
-        ``ClassVar``. One resolver feeds driver metrics, events, and the generic
-        operation metrics so a block never reports two categories.
-        """
-        return current_driver_type_override() or type(self).driver_type
-
-    @property
-    def metrics(self) -> DriverMetrics:
-        """Telemetry handle for this driver (see the driver-author guide).
-
-        The handle is cached per driver instance; tests that build a
-        partially constructed driver (with ``object.__new__``) must set
-        ``labels``.
-        """
-        handle = self.__dict__.get("_metrics_handle")
-        if handle is not None:
-            return handle
-        module = type(self).__module__
-        package = module.split(".")[0]
-        namespace = type(self).metrics_namespace
-        if namespace is None:
-            if package.startswith("jumpstarter_driver_"):
-                namespace = package[len("jumpstarter_driver_") :]
-            else:
-                namespace = package
-        handle = DriverMetrics(
-            namespace=namespace,
-            driver_type=self._resolve_driver_type,
-            logger=self.logger,
-            exporter_default=self.name,
-            package=package,
-            source=f"{module}:{type(self).__qualname__}",
-        )
-        self.__dict__["_metrics_handle"] = handle
-        return handle
-
     def emit_event(
         self,
         message: str,
@@ -209,7 +166,7 @@ class Driver(
     ) -> None:
         """Record one structured operational event (JEP-0013 DD-2).
 
-        The record carries ``driver_type`` (resolver), ``operation``,
+        The record carries ``driver_type``, ``operation``,
         ``result``, the current ``lease_id``/``client``, bounded
         ``structured_fields``, and — when ``event`` is set — a stable event
         name in ``structured_fields["event"]`` that callers can filter on
@@ -237,7 +194,7 @@ class Driver(
         result: str | None,
         event: str | None,
     ) -> dict[str, Any]:
-        extra: dict[str, Any] = {"driver_type": self._resolve_driver_type()}
+        extra: dict[str, Any] = {"driver_type": self.driver_type}
         if operation is not None:
             extra["operation"] = operation
         if result is not None:
@@ -356,7 +313,7 @@ class Driver(
                 exporter=exporter_from_log_context(default=self.name if hasattr(self, "name") else "unknown"),
                 operation=operation,
                 result=result,
-                driver_type=self._resolve_driver_type(),
+                driver_type=self.driver_type,
                 duration_seconds=duration_seconds,
                 exemplars=exemplars_from_log_context(),
                 error_type=error_type,
@@ -366,7 +323,7 @@ class Driver(
                 "Failed to record operation metrics",
                 extra={
                     "operation": operation,
-                    "driver_type": self._resolve_driver_type(),
+                    "driver_type": self.driver_type,
                     "result": result,
                     "error_type": error_type,
                 },
@@ -392,7 +349,7 @@ class Driver(
                     "Operation failed",
                     extra={
                         "operation": op,
-                        "driver_type": self._resolve_driver_type(),
+                        "driver_type": self.driver_type,
                         "result": "failure",
                         "error_type": error_type,
                     },
@@ -409,7 +366,7 @@ class Driver(
             "Operation failed",
             extra={
                 "operation": op,
-                "driver_type": self._resolve_driver_type(),
+                "driver_type": self.driver_type,
                 "result": "failure",
                 "error_type": "internal_error",
             },
@@ -424,7 +381,7 @@ class Driver(
         started = time.perf_counter()
         self.logger.info(
             "Operation started",
-            extra={"operation": op, "driver_type": self._resolve_driver_type()},
+            extra={"operation": op, "driver_type": self.driver_type},
         )
         try:
             method = await self.__lookup_drivercall(request.method, context, MARKER_DRIVERCALL)
@@ -449,7 +406,7 @@ class Driver(
             )
             self.logger.info(
                 "Operation completed",
-                extra={"operation": op, "driver_type": self._resolve_driver_type(), "result": "success"},
+                extra={"operation": op, "driver_type": self.driver_type, "result": "success"},
             )
             return response
         except grpc.aio.AbortError:
@@ -467,7 +424,7 @@ class Driver(
         started = time.perf_counter()
         self.logger.info(
             "Operation started",
-            extra={"operation": op, "driver_type": self._resolve_driver_type()},
+            extra={"operation": op, "driver_type": self.driver_type},
         )
         try:
             method = await self.__lookup_drivercall(request.method, context, MARKER_STREAMING_DRIVERCALL)
@@ -493,7 +450,7 @@ class Driver(
             )
             self.logger.info(
                 "Operation completed",
-                extra={"operation": op, "driver_type": self._resolve_driver_type(), "result": "success"},
+                extra={"operation": op, "driver_type": self.driver_type, "result": "success"},
             )
         except grpc.aio.AbortError:
             # Propagate context.abort() from lookup/handlers without recording

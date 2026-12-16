@@ -3,119 +3,145 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import driver_telemetry_check as telemetry_check
+import pytest
+
+from jumpstarter.driver import Driver
+from jumpstarter.metrics import Counter
+
+_DRIVER_MODULE = "from jumpstarter.driver import Driver\n\n\nclass {name}(Driver):\n    driver_type = 'power'\n"
+_NOT_IMPORTED = "raise RuntimeError('the check imported a test module')\n"
 
 
-def _package(root: Path, slug: str, driver_source: str) -> telemetry_check.DriverPackage:
-    path = root / "python" / "packages" / f"jumpstarter-driver-{slug}"
-    (path / f"jumpstarter_driver_{slug}").mkdir(parents=True)
-    (path / "pyproject.toml").write_text("[project]\nname = 'x'\n")
-    (path / f"jumpstarter_driver_{slug}" / "driver.py").write_text(driver_source)
-    return telemetry_check.DriverPackage(slug=slug, path=path)
+def _driver(name: str, driver_type: str | None, base: type = Driver, package: str = "checked", **attributes):
+    body = {"__module__": f"jumpstarter_driver_{package}.driver", **attributes}
+    if driver_type is not None:
+        body["driver_type"] = driver_type
+    return type(name, (base,), body)
 
 
-def _baseline(root: Path, entries: list[str]) -> None:
-    path = root / telemetry_check._BASELINE_RELATIVE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(["# header", *entries]) + "\n")
+def _write_package(root, package: str, files: dict[str, str]) -> None:
+    for relative, source in files.items():
+        path = root / package / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
 
 
-DRIVER_WITH_TYPE = '''
-class Power:
-    driver_type = "power"
+def test_discover_packages_returns_import_names(tmp_path):
+    for name in ("jumpstarter-driver-http-power", "jumpstarter-driver-power"):
+        (tmp_path / "python" / "packages" / name).mkdir(parents=True)
+        (tmp_path / "python" / "packages" / name / "pyproject.toml").write_text("[project]\n")
+    (tmp_path / "python" / "packages" / "jumpstarter-driver-empty").mkdir()
 
-    def __init__(self):
-        self.metrics.counter("cycles", "Power cycles", labels=("result",))
-        self.metrics.histogram("settle", "Settle", buckets=(1, 2))
-'''
-
-
-def test_scan_package_reads_type_and_metrics(tmp_path):
-    package = _package(tmp_path, "power", DRIVER_WITH_TYPE)
-
-    types, metrics = telemetry_check.scan_package(package)
-
-    assert types == {"power"}
-    assert [(m.metric_type, m.short_name, m.labels, m.buckets) for m in metrics] == [
-        ("counter", "cycles", ("result",), None),
-        ("histogram", "settle", (), (1.0, 2.0)),
-    ]
+    assert telemetry_check.discover_packages(tmp_path) == ["jumpstarter_driver_http_power", "jumpstarter_driver_power"]
 
 
-def test_scan_ignores_test_files(tmp_path):
-    package = _package(tmp_path, "power", "class Power:\n    driver_type = 'power'\n")
-    (package.path / "jumpstarter_driver_power" / "driver_test.py").write_text(
-        "class Fake:\n    driver_type = 'not-real'\n"
+def test_import_packages_loads_every_module_except_the_tests(tmp_path, monkeypatch):
+    package = "jumpstarter_driver_walked"
+    _write_package(
+        tmp_path,
+        package,
+        {
+            "__init__.py": "",
+            "driver.py": _DRIVER_MODULE.format(name="Top"),
+            "nested/__init__.py": "",
+            "nested/extra.py": _DRIVER_MODULE.format(name="Nested"),
+            "driver_test.py": _NOT_IMPORTED,
+            "test_driver.py": _NOT_IMPORTED,
+            "conftest.py": _NOT_IMPORTED,
+            "tests/__init__.py": "",
+            "tests/helpers.py": _NOT_IMPORTED,
+        },
     )
+    monkeypatch.syspath_prepend(tmp_path)
 
-    types, _ = telemetry_check.scan_package(package)
-    assert types == {"power"}
+    telemetry_check.import_packages([package])
 
-
-def test_checkout_directory_named_tests_is_not_a_test_file(tmp_path):
-    # A checkout under .../tests/... must still be scanned.
-    root = tmp_path / "tests"
-    package = _package(root, "power", DRIVER_WITH_TYPE)
-
-    types, metrics = telemetry_check.scan_package(package)
-
-    assert types == {"power"}
-    assert [m.short_name for m in metrics] == ["cycles", "settle"]
-
-
-def test_package_tests_directory_is_still_excluded(tmp_path):
-    package = _package(tmp_path, "power", "class Power:\n    driver_type = 'power'\n")
-    tests_dir = package.path / "jumpstarter_driver_power" / "tests"
-    tests_dir.mkdir()
-    (tests_dir / "helper.py").write_text("class Fake:\n    driver_type = 'not-real'\n")
-
-    types, _ = telemetry_check.scan_package(package)
-    assert types == {"power"}
-
-
-def test_scan_reads_keyword_name_and_help(tmp_path):
-    source = """
-class Power:
-    driver_type = "power"
-
-    def probe(self):
-        self.metrics.counter(name="attempts", help="Attempts.", labels=("result",))
-        self.metrics.histogram("settle", help="Settle")
-"""
-    package = _package(tmp_path, "power", source)
-
-    _, metrics = telemetry_check.scan_package(package)
-
-    assert [(m.metric_type, m.short_name, m.help) for m in metrics] == [
-        ("counter", "attempts", "Attempts."),
-        ("histogram", "settle", "Settle"),
+    assert [telemetry_check.class_ref(cls) for cls in telemetry_check.driver_classes([package])] == [
+        f"{package}.driver:Top",
+        f"{package}.nested.extra:Nested",
     ]
 
 
-def test_guard_accepts_baseline_entry(tmp_path):
-    package = _package(tmp_path, "sdwire", "class Sdwire:\n    pass\n")
-    errors = telemetry_check.check_guard([package], {"sdwire"})
-    assert errors == []
+def test_import_packages_fails_on_a_module_that_cannot_be_imported(tmp_path, monkeypatch):
+    package = "jumpstarter_driver_unimportable"
+    _write_package(
+        tmp_path,
+        package,
+        {"__init__.py": "", "nested/__init__.py": "import a_module_that_is_not_installed\n"},
+    )
+    monkeypatch.syspath_prepend(tmp_path)
+
+    with pytest.raises(ModuleNotFoundError, match="a_module_that_is_not_installed"):
+        telemetry_check.import_packages([package])
 
 
-def test_guard_rejects_unlisted_missing_type(tmp_path):
-    package = _package(tmp_path, "sdwire", "class Sdwire:\n    pass\n")
-    errors = telemetry_check.check_guard([package], set())
-    assert "sdwire: no driver_type and not listed in the baseline" in errors
+def test_driver_classes_lists_the_loaded_subclasses_of_the_packages():
+    power = _driver("ListedPower", "power", package="listed")
+    child = _driver("ListedChild", None, base=power, package="listed")
+    _driver("Elsewhere", "power", package="unlisted")
+
+    assert telemetry_check.driver_classes(["jumpstarter_driver_listed", "jumpstarter_driver_absent"]) == [child, power]
 
 
-def test_guard_rejects_stale_baseline_entry(tmp_path):
-    package = _package(tmp_path, "power", DRIVER_WITH_TYPE)
-    errors = telemetry_check.check_guard([package], {"power"})
-    assert any("stale baseline entry" in error for error in errors)
+def test_guard_sees_an_inherited_category():
+    interface = type("Interface", (), {"driver_type": "storage"})
+    inherited = type("Inherited", (interface, Driver), {"__module__": "jumpstarter_driver_checked.driver"})
+
+    assert telemetry_check.check_guard([inherited], set()) == []
 
 
-def test_guard_rejects_undocumented_type(tmp_path):
-    package = _package(tmp_path, "power", "class Power:\n    driver_type = 'made-up'\n")
-    errors = telemetry_check.check_guard([package], set())
-    assert any("undocumented driver_type" in error for error in errors)
+def test_guard_accepts_a_class_in_the_baseline():
+    legacy = _driver("Legacy", None)
+
+    assert telemetry_check.check_guard([legacy], {"jumpstarter_driver_checked.driver:Legacy"}) == []
+
+
+def test_guard_rejects_an_uncategorised_class_next_to_a_baselined_one():
+    classes = [_driver("Legacy", None), _driver("Newcomer", None)]
+
+    errors = telemetry_check.check_guard(classes, {"jumpstarter_driver_checked.driver:Legacy"})
+
+    assert errors == [
+        (
+            "jumpstarter_driver_checked.driver:Newcomer: driver_type is 'other'; "
+            "set a category or add the class to the baseline"
+        )
+    ]
+
+
+@pytest.mark.parametrize("entry", ["jumpstarter_driver_checked.driver:Power", "jumpstarter_driver_checked.driver:Gone"])
+def test_guard_rejects_a_stale_baseline_entry(entry):
+    errors = telemetry_check.check_guard([_driver("Power", "power")], {entry})
+
+    assert errors == [f"{entry}: stale baseline entry (the class has a category or no longer exists); remove the line"]
+
+
+def test_guard_rejects_an_undocumented_type():
+    errors = telemetry_check.check_guard([_driver("Rocket", "rocket")], set())
+
+    assert len(errors) == 1
+    assert errors[0].startswith("jumpstarter_driver_checked.driver:Rocket: undocumented driver_type 'rocket'")
+
+
+def test_catalog_lists_core_families_and_declared_driver_metrics():
+    _driver("CatalogPower", "power", checked_cycles=Counter("checked_cycles", "Cycles", labels=("result",)))
+
+    rows = {row["name"]: row for row in telemetry_check.build_catalog()}
+
+    assert "jumpstarter_operations_total" in rows
+    assert rows["jumpstarter_driver_checked_checked_cycles_total"] == {
+        "name": "jumpstarter_driver_checked_checked_cycles_total",
+        "short_name": "checked_cycles",
+        "namespace": "checked",
+        "type": "counter",
+        "help": "Cycles",
+        "labels": ["result"],
+        "buckets": None,
+        "package": "jumpstarter-driver-checked",
+        "source": "jumpstarter_driver_checked.driver:CatalogPower.checked_cycles",
+    }
 
 
 def test_catalog_reports_added_removed_and_changed(tmp_path):

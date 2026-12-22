@@ -15,6 +15,8 @@ from jumpstarter.exporter.hooks import HookExecutor
 pytestmark = pytest.mark.anyio
 
 FAIL = "exit 3"
+# With records, the lease is kept for the next exporter process instead: see restart_test.py.
+without_records = pytest.mark.parametrize("lab", [False], ids=["no-records"], indirect=True)
 
 
 async def test_hooks_bracket_a_lease_and_leave_the_exporter_available(lab):
@@ -147,6 +149,7 @@ async def test_lease_still_assigned_after_its_release_is_not_served_again(lab):
     assert lab.hooks_run()[:2] == ["before A", "before B"]
 
 
+@without_records
 async def test_stop_cleans_up_the_lease_it_interrupts(lab):
     async with lab.idle(lab.exporter(lab.hooks())) as run:
         lab.controller.assign("A")
@@ -159,6 +162,7 @@ async def test_stop_cleans_up_the_lease_it_interrupts(lab):
     assert lab.controller.released == []
 
 
+@without_records
 async def test_stop_cuts_setup_off_and_cleans_up(lab):
     async with lab.idle(lab.exporter(lab.hooks(before=lab.gate("setup")))) as run:
         lab.controller.assign("A")
@@ -195,6 +199,7 @@ async def test_drain_serves_the_lease_to_its_end(lab):
     assert lab.controller.unregistered == 1
 
 
+@without_records
 async def test_stop_overrides_a_drain(lab):
     async with lab.idle(lab.exporter(lab.hooks())) as run:
         lab.controller.assign("A")
@@ -226,6 +231,7 @@ async def test_drain_stops_an_idle_exporter(lab):
     assert lab.events() == []
 
 
+@without_records
 async def test_cancelled_exporter_still_cleans_up(lab):
     exporter = lab.exporter(lab.hooks())
 
@@ -244,6 +250,7 @@ async def test_cancelled_exporter_still_cleans_up(lab):
     assert lab.events()[-3:] == ["cancel", "after A", "close"]
 
 
+@without_records
 @pytest.mark.parametrize(
     ("code", "exit_code"), [(grpc.StatusCode.UNAUTHENTICATED, 75), (grpc.StatusCode.INVALID_ARGUMENT, 1)]
 )

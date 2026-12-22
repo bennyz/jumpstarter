@@ -122,7 +122,8 @@ By default the exporter waits for the next {term}`lease` when one ends. With
 `jmp run` exits after serving one lease instead.
 
 On `SIGINT`, `SIGTERM` or `SIGQUIT`, `jmp run` stops without waiting for the current
-lease to end. On `SIGHUP`, it waits for the current lease to end, and
+lease to end, and [goes on with the lease](hooks.md#exporter-restarts) when it is
+started again. On `SIGHUP`, it waits for the current lease to end, and
 stops right away when no lease is active. It then exits with status 128 plus the
 signal number.
 

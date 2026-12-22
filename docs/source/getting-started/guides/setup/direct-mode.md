@@ -43,8 +43,9 @@ hooks:
 ```
 
 The {term}`hook`s section is optional. `beforeLease` hook runs once when the exporter
-starts (before any client connects), and `afterLease` hook runs on shutdown. Hook
-scripts can use {term}`j` commands to interact with the {term}`driver`s.
+starts (before any client connects), and `afterLease` hook runs once when a client
+ends the {term}`session` or, at the latest, on shutdown. Hook scripts can use
+{term}`j` commands to interact with the {term}`driver`s.
 
 ### Start the Exporter
 

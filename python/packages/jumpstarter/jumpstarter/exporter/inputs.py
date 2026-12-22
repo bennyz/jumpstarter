@@ -8,6 +8,8 @@ from enum import IntEnum
 from anyio import Event, create_task_group
 from jumpstarter_protocol import jumpstarter_pb2
 
+from jumpstarter.exporter.hook_record import HookRecord
+
 
 @dataclass(frozen=True)
 class LeaseKey:
@@ -37,9 +39,18 @@ class StopMode(IntEnum):
 @dataclass(frozen=True)
 class Inputs:
     assignment: Assignment | None = None
+    assignment_known: bool = False
+    """False until the exporter is first told whether it has a lease."""
+    hook_record: HookRecord | None = None
+    """None if the controller does not keep one: it is older than v0.10, or there is none."""
     end_session: LeaseKey | None = None
     """The assignment whose client last asked to end its session."""
     stop: StopMode | None = None
+
+    @property
+    def stopping(self) -> bool:
+        """Whether the exporter stops without waiting for its lease to end."""
+        return self.stop is StopMode.NOW
 
     def holds(self, key: LeaseKey | None) -> bool:
         """Whether the lease is still assigned to this exporter."""
@@ -86,10 +97,10 @@ class InputBuffer:
         if current is None or (current.key.name, current.key.uid) != (name, uid):
             self._assignments += 1
         key = LeaseKey(name, uid, self._assignments)
-        self._publish(assignment=Assignment(key, client_name, dict(context or {})))
+        self._publish(assignment=Assignment(key, client_name, dict(context or {})), assignment_known=True)
 
     def release(self) -> None:
-        self._publish(assignment=None)
+        self._publish(assignment=None, assignment_known=True)
 
     def request_stop(self, mode: StopMode) -> None:
         self._publish(stop=max(mode, self.latest.stop or mode))
@@ -99,6 +110,8 @@ class InputBuffer:
 
     async def send(self, status: jumpstarter_pb2.StatusResponse) -> None:
         """Take an update from the controller's Status stream."""
+        # Published first: whoever sees the assignment also sees how far its hooks got.
+        self._publish(hook_record=HookRecord.from_proto(status.lease_hooks) if status.HasField("lease_hooks") else None)
         if status.leased and status.lease_name:
             self.assign(
                 status.lease_name, uid=status.lease_uid, client_name=status.client_name, context=status.context

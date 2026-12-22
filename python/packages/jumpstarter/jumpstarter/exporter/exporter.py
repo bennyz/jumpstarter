@@ -3,7 +3,7 @@ import logging
 import math
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Self
@@ -37,10 +37,12 @@ from jumpstarter.common.telemetry_token import TelemetryCredential
 from jumpstarter.config.env import JMP_GRPC_INSECURE, JUMPSTARTER_GRPC_INSECURE
 from jumpstarter.config.exporter import DEFAULT_STATUS_STREAM_RETRY_TIMEOUT, HookInstanceConfigV1Alpha1
 from jumpstarter.config.tls import TLSConfigV1Alpha1
-from jumpstarter.exporter.hooks import HookExecutor, HookType
+from jumpstarter.exporter.hook_record import update_request
+from jumpstarter.exporter.hooks import HOOK_NAMES, HookExecutor, HookType
 from jumpstarter.exporter.inputs import InputBuffer, LeaseKey, StopMode
 from jumpstarter.exporter.lease_context import LeaseContext
-from jumpstarter.exporter.lifecycle import Lifecycle
+from jumpstarter.exporter.lease_steps import HookState
+from jumpstarter.exporter.lifecycle import Lifecycle, OpenSession
 from jumpstarter.exporter.metrics_stream import MetricsStreamClient
 from jumpstarter.exporter.session import Session
 from jumpstarter.exporter.telemetry import TelemetryLogHandler
@@ -79,6 +81,7 @@ _RESTARTABLE_STREAM_CODES = frozenset({
     grpc.StatusCode.PERMISSION_DENIED,
 })
 _TEMPORARY_STREAM_FAILURE_EXIT_CODE = 75  # EX_TEMPFAIL; service managers may restart this.
+_RECORD_REFUSED_CODES = frozenset({grpc.StatusCode.FAILED_PRECONDITION, grpc.StatusCode.INVALID_ARGUMENT})
 
 
 def _rpc_backoff(attempt: int) -> float:
@@ -365,6 +368,14 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         """The status last reported."""
         return self._exporter_status
 
+    @property
+    def records_lease_hooks(self) -> bool:
+        """Whether the controller is to keep a record of hooks, for the next exporter process to go on from.
+
+        Not with exit_on_lease_end: the runtime the lease uses goes away with the process.
+        """
+        return self.hook_executor is not None and not self.exit_on_lease_end
+
     def hook_config(self, hook: HookType) -> HookInstanceConfigV1Alpha1 | None:
         return getattr(self.hook_executor.config, hook) if self.hook_executor is not None else None
 
@@ -525,11 +536,11 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                 jumpstarter_pb2.RegisterRequest(
                     labels=self.labels,
                     reports=response.reports,
+                    records_lease_hooks=self.records_lease_hooks,
                 )
             )
         # Mark exporter as registered internally
         self._registered = True
-        await self.report_status(ExporterStatus.AVAILABLE, "Exporter registered and available")
 
         # Discover optional telemetry service endpoint.
         await self._setup_telemetry()
@@ -808,6 +819,32 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             if await self._send_report_status_rpc(request):
                 logger.info("Updated status to %s: %s", status, message)
 
+    async def record_hook(self, key: LeaseKey, hook: HookType, state: HookState) -> bool:
+        """Write a hook's state to the controller's record; False if it was refused or given up on.
+
+        Tries for as long as the controller cannot store it. An exporter that is told to
+        stop does not try again: the next process goes on from what is on record.
+        """
+        request = update_request(key.name, key.uid, hook, state)
+        description = f"{HOOK_NAMES[hook]} hook of lease {key.name} as {state.phase.name.lower()}"
+        attempt = 0
+        while True:
+            try:
+                async with self._controller_stub() as controller:
+                    await controller.UpdateLeaseHooks(request, timeout=_RPC_TIMEOUT)
+                return True
+            except (grpc.aio.AioRpcError, CertificateDiscoveryError, OSError) as error:
+                if isinstance(error, grpc.aio.AioRpcError) and error.code() in _RECORD_REFUSED_CODES:
+                    logger.warning("Controller refused to record %s: %s", description, error.details())
+                    return False
+                logger.warning("Could not record %s, attempt %d: %s", description, attempt + 1, error)
+            async with self.inputs.cancel_when(lambda inputs: inputs.stopping):
+                await sleep(_rpc_backoff(attempt))
+            if self.inputs.latest.stopping:
+                logger.warning("Giving up on recording %s: the exporter is stopping", description)
+                return False
+            attempt += 1
+
     async def release_lease(self, key: LeaseKey) -> None:
         """Ask the controller to end the lease, unless it has ended.
 
@@ -827,7 +864,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         ok, _ = await self._retry_rpc(
             lambda ctrl: ctrl.ReleaseLease(jumpstarter_pb2.ReleaseLeaseRequest(name=key.name), timeout=_RPC_TIMEOUT),
             "release lease",
-            wanted=lambda: self.inputs.latest.holds(key) and self.inputs.latest.stop is not StopMode.NOW,
+            wanted=lambda: self.inputs.latest.holds(key) and not self.inputs.latest.stopping,
         )
         if ok:
             logger.info("Released lease %s via ReleaseLease RPC", key.name)
@@ -912,6 +949,8 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             exporter_name=self.exporter_name,
             root_device=self.device_factory(),
             motd=self.motd,
+            # The exporter may be about to go on with a lease.
+            reset_device=False,
         ) as session:
             # Create a Unix socket
             async with session.serve_unix_async() as path:
@@ -924,7 +963,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                 yield session, path
 
     @asynccontextmanager
-    async def session_for_lease(self):
+    async def session_for_lease(self, *, reset_device: bool):
         """Create and manage an exporter Session context with separate hook socket.
 
         This creates two Unix sockets:
@@ -948,6 +987,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             exporter_name=self.exporter_name,
             root_device=self.device_factory(),
             motd=self.motd,
+            reset_device=reset_device,
         ) as session:
             # Create dual Unix sockets - one for clients, one for hooks
             async with session.serve_unix_with_hook_socket_async() as (main_path, hook_path):
@@ -956,10 +996,10 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         logger.info("Session closed")
 
     @asynccontextmanager
-    async def _lease_session(self, lease: LeaseContext) -> AsyncGenerator[None]:
+    async def _lease_session(self, lease: LeaseContext, *, reset_device: bool) -> AsyncGenerator[None]:
         """Open a session for the lease and let clients connect to it through the router."""
         assert self._tg is not None
-        async with self.session_for_lease() as (session, socket_path, hook_socket_path):
+        async with self.session_for_lease(reset_device=reset_device) as (session, socket_path, hook_socket_path):
             self._attach(lease, session, socket_path, hook_socket_path)
             closed = Event()
             clients = await self._tg.start(self._accept_clients, lease, closed)
@@ -1010,7 +1050,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         finally:
             closed.set()
 
-    async def _run_lifecycle(self, open_session: Callable[[LeaseContext], AbstractAsyncContextManager[None]]) -> None:
+    async def _run_lifecycle(self, open_session: OpenSession) -> None:
         """Run the lifecycle to its end.
 
         Cancelling this, which also happens when a background task fails, stops
@@ -1118,6 +1158,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         port: int,
         lease: LeaseContext,
         *,
+        reset_device: bool,
         tls_credentials: grpc.ServerCredentials | None,
         interceptors: list | None,
     ) -> AsyncGenerator[None]:
@@ -1129,6 +1170,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                 exporter_name=self.exporter_name,
                 root_device=self.device_factory(),
                 motd=self.motd,
+                reset_device=reset_device,
             ) as session,
         ):
             self._attach(lease, session, str(hook_path), str(hook_path))

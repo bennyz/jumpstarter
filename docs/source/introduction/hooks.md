@@ -107,6 +107,7 @@ hooks:
 | `hooks.<hook>.script`    | string  | *(required)* | Inline script or path to a script file (auto-detected)                                                                                                                                     |
 | `hooks.<hook>.timeout`   | integer | `120`        | Maximum execution time in seconds                                                                                                                                                          |
 | `hooks.<hook>.onFailure` | string  | `"warn"`     | Action on failure: `"warn"`, `"endLease"`, or `"exit"`                                                                                                                                     |
+| `hooks.<hook>.onInterrupt` | string | `"rerun"`   | What to do with a hook that an exporter restart cut off: `"rerun"` or `"fail"`. See [Exporter Restarts](#exporter-restarts)                                                               |
 
 ### Script Modes
 
@@ -139,7 +140,7 @@ communicate with the exporter session:
 | ------------------- | ----------------------------------------------------------------------------------- |
 | `JUMPSTARTER_HOST`  | Unix socket path for `j` CLI access to the exporter session                         |
 | `LEASE_NAME`        | Name of the current lease assigned by the controller                                |
-| `CLIENT_NAME`       | Name of the client holding the lease                                                |
+| `CLIENT_NAME`       | Name of the client holding the lease, or that held it if it has ended               |
 | `JMP_DRIVERS_ALLOW` | Set to `UNSAFE` to enable access to all drivers (hooks run locally on the exporter) |
 | `JMP_MOTD_FILE`     | `beforeLease` only: path to a file; content written here is appended to the motd shown to the client |
 
@@ -256,6 +257,65 @@ When a hook exceeds its `timeout`, the process is terminated with `SIGTERM`
 followed by `SIGKILL` if the process does not exit within a few seconds. The
 resulting failure is then handled according to the `onFailure` setting, exactly
 as if the script had exited with a non-zero exit code.
+
+## Exporter Restarts
+
+Hooks belong to the {term}`lease`, not to the exporter process. When the exporter
+stops during a lease (on `SIGTERM`, `SIGINT` or `SIGQUIT`, after losing the
+controller, or in a crash), the lease stays, and the exporter goes on with it when
+it starts again. Client connections drop, a running `beforeLease` hook is
+stopped, and `afterLease` does not run yet.
+
+What the restarted exporter does depends on how far the hooks got:
+
+| Hooks                                | Lease still active                    | Lease ended in the meantime |
+| ------------------------------------ | ------------------------------------- | --------------------------- |
+| `beforeLease` finished               | serves clients again; no hook runs    | runs `afterLease`           |
+| `beforeLease` cut off                | follows `onInterrupt`                 | runs `afterLease`           |
+| `beforeLease` failed with `endLease` | releases the lease; skips `afterLease` | skips `afterLease`          |
+| `beforeLease` failed with `exit`     | waits for the lease to end; skips `afterLease` | skips `afterLease`  |
+| `afterLease` cut off                 | follows `onInterrupt`                 | follows `onInterrupt`       |
+
+The controller gives the exporter no new lease until the `afterLease` hook it
+still owes is done, so cleanup never runs on a device that someone else uses.
+
+To let the current lease end before the exporter stops, send `SIGHUP` instead.
+
+### Hooks Cut Off by a Restart
+
+A hook that was running when the exporter stopped may have done any part of its
+work. `onInterrupt` says what to do with it:
+
+- `rerun` (default): run it again. After 3 attempts it fails instead, and
+  `onFailure` applies. `LEASE_NAME` stays the same, so a script can tell that it
+  has run for this lease before.
+- `fail`: do not run it again. It fails, and `onFailure` applies. Use this for a
+  hook that must not run twice.
+
+An `afterLease` hook that is running when the exporter is told to stop is allowed
+to finish first. Give the service manager a stop timeout longer than the hook's
+`timeout`: `TimeoutStopSec=` in a systemd unit (90 seconds by default),
+`StopTimeout=` in a Quadlet unit (10 seconds by default) or
+`terminationGracePeriodSeconds` in Kubernetes (30 seconds by default).
+
+### Requirements
+
+The controller must keep a record of each lease's hooks; it is in
+`status.leaseHooks` of the Exporter resource. The exporter starts a hook only once
+the controller has stored that it is running, so a lease waits while the controller
+cannot be reached.
+
+With a controller that keeps no such record, or with `exitOnLeaseEnd`, an exporter
+that stops during a lease runs the `afterLease` hook first, and one that starts
+during a lease runs the `beforeLease` hook.
+
+```{note}
+Going on with a lease does not reset the device, but some drivers do not keep it
+running: when the exporter stops, the Tasmota power driver switches its outlet off
+and the Android emulator driver stops its emulator, and the QEMU driver does not
+find a VM that it started before the restart. The `beforeLease` hook does not run
+again to start the device.
+```
 
 ## Use Cases
 

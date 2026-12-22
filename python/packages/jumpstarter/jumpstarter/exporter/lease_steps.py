@@ -3,12 +3,16 @@
 next_step is the whole lifecycle of a lease. It holds no state and does no I/O: the
 lifecycle (lifecycle.py) performs the step it names, writes down the result in the
 LeaseRecord, and asks again. A step never comes back once the lease is past it.
+
+An exporter that restarts goes on with a lease in the same way. It only starts with the
+record the controller kept, in which a hook that was cut off is still running.
 """
 
 from dataclasses import dataclass
 from enum import IntEnum
 
 from jumpstarter.common import HOOK_WARNING_PREFIX, ExporterStatus, LeaseHookPhase
+from jumpstarter.config.exporter import MAX_HOOK_ATTEMPTS, HookInstanceConfigV1Alpha1
 
 
 @dataclass(frozen=True)
@@ -19,6 +23,8 @@ class HookState:
     on_failure: str = ""
     """What a failed hook leads to: 'warn', 'endLease' or 'exit'; empty if it failed before its script ran."""
     message: str = ""
+    attempts: int = 1
+    """Times it was started; more than one if an exporter restart cut it off."""
 
     @property
     def finished(self) -> bool:
@@ -47,6 +53,8 @@ class LeaseRecord:
     before_lease: HookState | None = None
     after_lease: HookState | None = None
     release_requested: bool = False
+    refused: bool = False
+    """The controller did not take a change to the record, so the lease is no longer this exporter's."""
 
     @property
     def setup_gave_up(self) -> bool:
@@ -70,19 +78,26 @@ class Step(IntEnum):
     """Nothing is left to do."""
 
 
-def next_step(record: LeaseRecord, *, held: bool, end_session: bool, stopping: bool) -> Step:
+def next_step(record: LeaseRecord, *, held: bool, end_session: bool, stopping: bool, resumable: bool) -> Step:
     """The step a lease needs now.
 
     held: the lease is still assigned to this exporter
     end_session: its client is done with it
     stopping: the exporter stops without waiting for the lease to end
+    resumable: the controller has the record too, so the next exporter process can go on from here
     """
     before, after = record.before_lease, record.after_lease
+    if stopping and resumable:
+        return Step.CLOSE
+    held = held and not record.refused
     if before is None:
         return Step.SET_UP if held and not stopping else Step.CLOSE
-    if after is None or not after.finished:
-        if held and not stopping and not end_session and before.finished and not record.setup_gave_up:
+    if after is None and held and not stopping:
+        if not before.finished:
+            return Step.SET_UP
+        if not end_session and not record.setup_gave_up:
             return Step.SERVE
+    if after is None or not (after.finished or record.refused):
         return Step.CLEAN_UP
     if not held or stopping:
         return Step.CLOSE
@@ -91,9 +106,28 @@ def next_step(record: LeaseRecord, *, held: bool, end_session: bool, stopping: b
     return Step.HOLD
 
 
+def start_hook(name: str, cut_off: HookState | None, config: HookInstanceConfigV1Alpha1 | None) -> HookState:
+    """The state a hook enters when its turn comes: running, or finished if it is not to run.
+
+    cut_off: the state an exporter restart left it in, if it had started
+    """
+    attempts = cut_off.attempts if cut_off is not None else 0
+    if config is None:
+        message = f"no {name} hook configured"
+        return HookState(LeaseHookPhase.SKIPPED, message=message, attempts=max(attempts, 1))
+    if cut_off is None or (config.on_interrupt == "rerun" and attempts < MAX_HOOK_ATTEMPTS):
+        return HookState(LeaseHookPhase.RUNNING, attempts=attempts + 1)
+    cause = "an exporter restart" if attempts == 1 else f"{attempts} exporter restarts"
+    return HookState(LeaseHookPhase.FAILED, config.on_failure, f"{name} hook was cut off by {cause}", attempts)
+
+
 def reported_status(record: LeaseRecord) -> tuple[ExporterStatus, str]:
     """The status that tells clients and the controller how the lease's hooks went."""
     before, after = record.before_lease, record.after_lease
+    if after is not None and not after.finished:
+        return ExporterStatus.AFTER_LEASE_HOOK, "Running afterLease hook"
+    if after is None and before is not None and not before.finished:
+        return ExporterStatus.BEFORE_LEASE_HOOK, "Running beforeLease hook"
     if before is not None and record.setup_gave_up:
         return ExporterStatus.BEFORE_LEASE_HOOK_FAILED, _failure("beforeLease", before)
     if after is not None:

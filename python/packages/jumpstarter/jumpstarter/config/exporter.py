@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_STATUS_STREAM_RETRY_TIMEOUT = 30 * 60.0
 
+MAX_HOOK_ATTEMPTS = 3
+"""Times a hook is started before being cut off by an exporter restart counts as a failure."""
+
 
 class HookInstanceConfigV1Alpha1(BaseModel):
     """Configuration for a specific lifecycle hook."""
@@ -57,6 +60,18 @@ class HookInstanceConfigV1Alpha1(BaseModel):
         description=(
             "Action to take when the expected exit code is not returned: 'endLease' to end the lease, "
             "'exit' takes the exporter offline and ends the lease, 'warn' continues and prints a warning"
+        ),
+    )
+    on_interrupt: Literal[
+        "rerun",
+        "fail",
+    ] = Field(
+        default="rerun",
+        alias="onInterrupt",
+        description=(
+            "What a restarted exporter does with a hook that the restart cut off: 'rerun' runs it again "
+            f"(up to {MAX_HOOK_ATTEMPTS} attempts in total, then it fails), 'fail' does not. "
+            "onFailure applies to a hook that fails this way too."
         ),
     )
 

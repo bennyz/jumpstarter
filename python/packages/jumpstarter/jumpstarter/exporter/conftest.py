@@ -15,7 +15,7 @@ import pytest
 from anyio import Event, create_task_group, fail_after, sleep, sleep_forever
 from jumpstarter_protocol import jumpstarter_pb2, jumpstarter_pb2_grpc, router_pb2_grpc
 
-from jumpstarter.common import ExporterStatus
+from jumpstarter.common import ExporterStatus, LeaseHookPhase
 from jumpstarter.config.exporter import HookConfigV1Alpha1, HookInstanceConfigV1Alpha1
 from jumpstarter.config.tls import TLSConfigV1Alpha1
 from jumpstarter.driver import Driver
@@ -44,11 +44,44 @@ class Board(Driver):
         self._note("close")
 
 
+def _setup_refusal(record, new, is_assigned: bool) -> str | None:
+    if not is_assigned and (not record.HasField("before_lease") or new.phase == LeaseHookPhase.RUNNING):
+        return "the lease is not assigned"
+    return "cleanup has started" if record.HasField("after_lease") else None
+
+
+def _cleanup_refusal(record) -> str | None:
+    if not record.HasField("before_lease") or record.before_lease.phase == LeaseHookPhase.RUNNING:
+        return "setup has not finished"
+    return None
+
+
+def _phase_refusal(old, new) -> str | None:
+    if old is None:
+        starts = new.phase in (LeaseHookPhase.RUNNING, LeaseHookPhase.SKIPPED)
+        return None if starts else "the hook has not started"
+    if old == new:
+        return None
+    if old.phase != LeaseHookPhase.RUNNING:
+        return "the hook has finished"
+    fits = new.attempts > old.attempts if new.phase == LeaseHookPhase.RUNNING else new.attempts == old.attempts
+    return None if fits else f"attempt {old.attempts} is running"
+
+
 @dataclass(kw_only=True)
 class FakeController(jumpstarter_pb2_grpc.ControllerServiceServicer, router_pb2_grpc.RouterServiceServicer):
-    """The controller and router as one exporter sees them."""
+    """The controller and router as one exporter sees them.
 
+    With keeps_records, it follows the controller's rules for lease hook records
+    (applyLeaseHookUpdate in controller_service.go) and for giving out an exporter
+    that owes a cleanup (OwesAfterLease).
+    """
+
+    keeps_records: bool = False
     lease: dict | None = None
+    record: jumpstarter_pb2.LeaseHooks = field(default_factory=jumpstarter_pb2.LeaseHooks)
+    loses_replies_to: str | None = None
+    """Name of a method that does its work and then fails to answer."""
     statuses: list[str] = field(default_factory=list)
     messages: list[str] = field(default_factory=list)
     released: list[str] = field(default_factory=list)
@@ -60,12 +93,36 @@ class FakeController(jumpstarter_pb2_grpc.ControllerServiceServicer, router_pb2_
     errors: dict[str, grpc.StatusCode] = field(default_factory=dict)
     """Status code to fail a method with, by method name."""
     calls: Counter = field(default_factory=Counter)
+    _records_hooks: bool = False
+    _waiting: dict | None = None
     _dials: list[str] = field(default_factory=list)
     _changed: Event = field(default_factory=Event)
 
     def assign(self, name: str, *, uid: str | None = None, client: str = "client", **context: str) -> None:
-        self.lease = {"lease_name": name, "lease_uid": uid or f"uid-{name}", "client_name": client, "context": context}
+        lease = {"lease_name": name, "lease_uid": uid or f"uid-{name}", "client_name": client, "context": context}
+        is_other = self.lease is None or self.lease["lease_uid"] != lease["lease_uid"]
+        if is_other and self.owes_cleanup():
+            self.lease, self._waiting = None, lease
+        else:
+            self.lease = lease
         self.notify()
+
+    def owes_cleanup(self) -> bool:
+        """Whether the exporter is kept from new leases until it cleaned up after the last one."""
+        after = self.record.after_lease if self.record.HasField("after_lease") else None
+        return (
+            self._records_hooks
+            and self.record.HasField("before_lease")
+            and (after is None or after.phase == LeaseHookPhase.RUNNING)
+        )
+
+    def recorded(self) -> list[tuple[str, str, int]]:
+        """The hooks on record, as (hook, phase, attempts)."""
+        return [
+            (hook, LeaseHookPhase(state.phase).name, state.attempts)
+            for hook in ("before_lease", "after_lease")
+            if self.record.HasField(hook) and (state := getattr(self.record, hook))
+        ]
 
     def end_lease(self) -> None:
         self.lease = None
@@ -103,11 +160,15 @@ class FakeController(jumpstarter_pb2_grpc.ControllerServiceServicer, router_pb2_
             await context.abort(self.errors[method], f"{method} fails")
 
     def _status_response(self) -> jumpstarter_pb2.StatusResponse:
-        return jumpstarter_pb2.StatusResponse(leased=self.lease is not None, **(self.lease or {}))
+        record = {"lease_hooks": self.record} if self.keeps_records else {}
+        return jumpstarter_pb2.StatusResponse(leased=self.lease is not None, **(self.lease or {}), **record)
 
     async def Register(self, request, context):
         await self._enter("Register", context)
         self.registrations += 1
+        self._records_hooks = self.keeps_records and request.records_lease_hooks
+        if not self._records_hooks:
+            self.record = jumpstarter_pb2.LeaseHooks()
         return jumpstarter_pb2.RegisterResponse(uuid=str(uuid4()))
 
     async def Unregister(self, request, context):
@@ -133,6 +194,38 @@ class FakeController(jumpstarter_pb2_grpc.ControllerServiceServicer, router_pb2_
         self.notify()
         return jumpstarter_pb2.ReleaseLeaseResponse()
 
+    async def UpdateLeaseHooks(self, request, context):
+        await self._enter("UpdateLeaseHooks", context)
+        if not self.keeps_records:
+            await context.abort(grpc.StatusCode.UNIMPLEMENTED, "no records")
+        if refusal := self._apply(request):
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, refusal)
+        if self._waiting is not None and not self.owes_cleanup():
+            self.lease, self._waiting = self._waiting, None
+        self.notify()
+        if self.loses_replies_to == "UpdateLeaseHooks":
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "the reply is lost")
+        return self.record
+
+    def _apply(self, request) -> str | None:
+        """Take an update into the record, or say why not."""
+        hook = request.WhichOneof("hook")
+        is_assigned = self.lease is not None and self.lease["lease_uid"] == request.lease_uid
+        if self.lease is not None and not is_assigned:
+            return "another lease is assigned"
+        record = jumpstarter_pb2.LeaseHooks(lease_name=request.lease_name, lease_uid=request.lease_uid)
+        if self.record.lease_uid == request.lease_uid:
+            record.CopyFrom(self.record)
+        elif self.lease is not None:
+            record.client_name = self.lease["client_name"]
+        new = getattr(request, hook)
+        refusal = _setup_refusal(record, new, is_assigned) if hook == "before_lease" else _cleanup_refusal(record)
+        refusal = refusal or _phase_refusal(getattr(record, hook) if record.HasField(hook) else None, new)
+        if refusal is None:
+            getattr(record, hook).CopyFrom(new)
+            self.record = record
+        return refusal
+
     async def Status(self, request, context):
         sent = None
         while True:
@@ -140,7 +233,8 @@ class FakeController(jumpstarter_pb2_grpc.ControllerServiceServicer, router_pb2_
             while (changed := self._changed) and "Status" not in self.errors:
                 current = self._status_response()
                 if current != sent:
-                    sent = current
+                    sent = jumpstarter_pb2.StatusResponse()
+                    sent.CopyFrom(current)
                     yield current
                 if changed is self._changed:
                     await changed.wait()
@@ -187,7 +281,9 @@ class Lab:
         return self.path / "log"
 
     def events(self) -> list[str]:
-        return self.log.read_text().splitlines() if self.log.exists() else []
+        """What happened in this exporter process since it registered, which closes the board once."""
+        events = self.log.read_text().splitlines() if self.log.exists() else []
+        return events[1:] if events[:1] == ["close"] else events
 
     def hooks_run(self) -> list[str]:
         return [event for event in self.events() if event.startswith(("before", "after"))]
@@ -203,12 +299,12 @@ class Lab:
         script = f'echo "{name} $LEASE_NAME" >> {self.log}\necho "$JUMPSTARTER_HOST" > {self.path}/socket\n{then}'
         return HookInstanceConfigV1Alpha1.model_validate({"script": script, "timeout": TIMEOUT, **config})
 
-    def hooks(self, *, before: str = "", after: str = "", on_failure: str = "warn") -> HookExecutor:
+    def hooks(self, *, before: str = "", after: str = "", **config) -> HookExecutor:
         """Both hooks, with a script to run in each."""
         return HookExecutor(
             config=HookConfigV1Alpha1(
-                before_lease=self.hook("before", before, on_failure=on_failure),
-                after_lease=self.hook("after", after, on_failure=on_failure),
+                before_lease=self.hook("before", before, **config),
+                after_lease=self.hook("after", after, **config),
             )
         )
 
@@ -262,11 +358,18 @@ class Lab:
 
     @asynccontextmanager
     async def idle(self, exporter: Exporter):
-        """Run the exporter and forget what registration did to the board."""
-        async with self.running(exporter) as run:
-            await self.event("close")
+        """Run the exporter and wait until it can take a lease."""
+        async with self.started(exporter) as run:
             await self.controller.status(ExporterStatus.AVAILABLE)
-            self.log.unlink()
+            yield run
+
+    @asynccontextmanager
+    async def started(self, exporter: Exporter):
+        """Run the exporter as a new process, with a log of its own."""
+        self.log.unlink(missing_ok=True)
+        registrations = self.controller.registrations
+        async with self.running(exporter) as run:
+            await self.controller.until(lambda: self.controller.registrations > registrations)
             yield run
 
     @asynccontextmanager
@@ -277,10 +380,11 @@ class Lab:
             yield jumpstarter_pb2_grpc.ExporterServiceStub(channel)
 
 
-@pytest.fixture
-async def lab(tmp_path, monkeypatch, tls_server_credentials):
+@pytest.fixture(params=[False, True], ids=["no-records", "records"])
+async def lab(request, tmp_path, monkeypatch, tls_server_credentials):
+    """A lab with a controller that keeps no hook records, and one that does."""
     monkeypatch.setenv("JUMPSTARTER_GRPC_INSECURE", "1")
-    controller = FakeController()
+    controller = FakeController(keeps_records=request.param)
     server = grpc.aio.server()
     server.add_insecure_port(f"unix://{tmp_path}/controller.sock")
     controller.address = f"127.0.0.1:{server.add_secure_port('127.0.0.1:0', tls_server_credentials)}"

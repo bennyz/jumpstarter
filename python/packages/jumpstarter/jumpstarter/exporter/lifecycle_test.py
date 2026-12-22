@@ -97,9 +97,12 @@ async def test_setup_failure_policy(lab, policy):
         elif policy == "endLease":
             await lab.controller.until(lambda: lab.controller.released)
         else:
-            await lab.event("before A")
-            await sleep(0.5)
-            assert not run.done.is_set()  # the client gets to see the failure first
+            await lab.controller.status(ExporterStatus.OFFLINE)
+            async with lab.session() as session:  # its client gets to see the failure first
+                await _session_status(session, ExporterStatus.BEFORE_LEASE_HOOK_FAILED)
+            lab.controller.dial("late")
+            await lab.controller.until(lambda: lab.controller.bridged == ["late"])
+            assert not run.done.is_set()
             lab.controller.end_lease()
             await run.finished()
         await lab.event("close")
@@ -359,6 +362,77 @@ async def test_clients_connect_only_once_setup_is_over(lab):
         await lab.event("cleanup waits")
         lab.open_gate("cleanup")
         await lab.controller.status(ExporterStatus.AVAILABLE)
+
+
+async def test_released_client_is_disconnected_before_cleanup_is_over(lab):
+    async with lab.idle(lab.exporter(lab.hooks(after=lab.gate("cleanup")))):
+        lab.controller.assign("A")
+        lab.controller.dial("client")
+        await lab.controller.until(lambda: lab.controller.bridged == ["client"])
+        lab.controller.end_lease()
+        await lab.event("cleanup waits")
+        await lab.controller.until(lambda: lab.controller.disconnected == ["client"])
+        lab.open_gate("cleanup")
+        await lab.controller.status(ExporterStatus.AVAILABLE)
+
+
+async def test_client_that_ends_its_session_stays_connected_until_release(lab):
+    async with lab.idle(lab.exporter(lab.hooks())):
+        lab.controller.assign("A")
+        lab.controller.dial("client")
+        await lab.controller.until(lambda: lab.controller.bridged == ["client"])
+        async with lab.session() as session:
+            await session.EndSession(jumpstarter_pb2.EndSessionRequest())
+        await lab.controller.status(ExporterStatus.AVAILABLE)
+        await sleep(0.2)
+        assert lab.controller.disconnected == []
+        lab.controller.end_lease()
+        await lab.controller.until(lambda: lab.controller.disconnected == ["client"])
+
+
+async def test_lease_without_a_client_is_not_cleaned_up(lab):
+    async with lab.idle(lab.exporter(lab.hooks())):
+        lab.controller.assign("A", client="")
+        await lab.controller.status(ExporterStatus.LEASE_READY)
+        lab.controller.end_lease()
+        await lab.controller.status(ExporterStatus.AVAILABLE)
+        await lab.event("close")
+    assert lab.hooks_run() == ["before A"]
+
+
+async def test_lease_that_ends_while_its_session_opens_is_not_set_up(lab):
+    exporter = lab.exporter(lab.hooks())
+    device_factory = exporter.device_factory
+
+    def device():
+        exporter.inputs.release()
+        return device_factory()
+
+    async with lab.idle(exporter):
+        exporter.device_factory = device
+        lab.controller.assign("A")
+        await lab.event("close")
+    assert lab.events() == ["reset", "close"]
+
+
+async def test_exporter_whose_cleanup_breaks_off_takes_no_other_lease(lab, monkeypatch):
+    def no_terminals_left():
+        raise OSError("out of pty devices")
+
+    async with lab.idle(lab.exporter(lab.hooks())) as run:
+        lab.controller.assign("A")
+        await lab.controller.status(ExporterStatus.LEASE_READY)
+        monkeypatch.setattr("pty.openpty", no_terminals_left)
+        lab.controller.end_lease()
+        await lab.controller.status(ExporterStatus.AFTER_LEASE_HOOK_FAILED)
+        await lab.event("close")
+        monkeypatch.undo()
+        lab.controller.assign("B")
+        await sleep(0.5)
+        assert lab.hooks_run() == ["before A"]
+        assert lab.controller.statuses[-1] == "AFTER_LEASE_HOOK_FAILED"
+        run.exporter.stop()
+        await run.finished()
 
 
 async def _session_status(session, expected):

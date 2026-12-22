@@ -8,6 +8,7 @@ import pytest
 
 from jumpstarter.common import HOOK_WARNING_PREFIX, ExporterStatus, LeaseHookPhase
 from jumpstarter.config.exporter import HookInstanceConfigV1Alpha1
+from jumpstarter.exporter.conftest import OUTCOMES, RUNNING, SKIPPED, SUCCEEDED, failed, results
 from jumpstarter.exporter.lease_steps import (
     HookState,
     LeaseRecord,
@@ -17,37 +18,6 @@ from jumpstarter.exporter.lease_steps import (
     reported_status,
     start_hook,
 )
-
-RUNNING = HookState(LeaseHookPhase.RUNNING)
-SKIPPED = HookState(LeaseHookPhase.SKIPPED)
-SUCCEEDED = HookState(LeaseHookPhase.SUCCEEDED)
-
-
-def failed(on_failure: str) -> HookState:
-    return HookState(LeaseHookPhase.FAILED, on_failure=on_failure)
-
-
-OUTCOMES = [SKIPPED, SUCCEEDED, failed("warn"), failed("endLease"), failed("exit"), failed("")]
-
-
-def results(step: Step, record: LeaseRecord, *, resumable: bool, forced: bool) -> list[LeaseRecord]:
-    """What the record of a lease can be once a step was performed, or cut off by a forced stop."""
-    cut_off = [record] if forced else []
-    match step:
-        case Step.SET_UP | Step.CLEAN_UP:
-            hook = "before_lease" if step is Step.SET_UP else "after_lease"
-            if step is Step.CLEAN_UP and record.before_lease == RUNNING:
-                record = replace(record, before_lease=failed(""))
-            done = [replace(record, **{hook: state}) for state in OUTCOMES]
-            if resumable:
-                done += [replace(record, **{hook: state}, refused=True) for state in [RUNNING, *OUTCOMES]]
-            if forced:
-                cut_off += [record, replace(record, **{hook: RUNNING})]
-            return done + cut_off
-        case Step.RELEASE:
-            return [replace(record, release_requested=True), *cut_off]
-        case _:
-            return [record]
 
 
 @dataclass(frozen=True)
@@ -186,10 +156,19 @@ def test_a_cut_off_hook_is_taken_up_again(held):
     ],
 )
 def test_how_a_hook_starts(cut_off, config, expected):
-    previous = HookState(LeaseHookPhase.RUNNING, attempts=cut_off) if cut_off else None
+    record = LeaseRecord(HookState(LeaseHookPhase.RUNNING, attempts=cut_off) if cut_off else None)
     hook = HookInstanceConfigV1Alpha1(script="true", **config) if config is not None else None
-    state = start_hook("beforeLease", previous, hook)
+    state = start_hook("before_lease", record, hook, has_client=True)
     assert (state.phase, state.on_failure, state.attempts) == expected
+
+
+@pytest.mark.parametrize("has_client", [True, False])
+@pytest.mark.parametrize("before", OUTCOMES)
+def test_cleanup_runs_unless_setup_gave_up_or_there_was_no_client(before, has_client):
+    hook = HookInstanceConfigV1Alpha1(script="true")
+    state = start_hook("after_lease", LeaseRecord(before), hook, has_client=has_client)
+    runs = has_client and before not in (failed("endLease"), failed("exit"))
+    assert state.phase is (LeaseHookPhase.RUNNING if runs else LeaseHookPhase.SKIPPED)
 
 
 @pytest.mark.parametrize(

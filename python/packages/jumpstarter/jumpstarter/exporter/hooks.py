@@ -19,15 +19,13 @@ from jumpstarter.common import LogSource
 from jumpstarter.common.process import signal_group
 from jumpstarter.config.env import JMP_MOTD_FILE
 from jumpstarter.config.exporter import HookConfigV1Alpha1, HookInstanceConfigV1Alpha1
+from jumpstarter.exporter.lease_steps import HookType
 from jumpstarter.exporter.session import Session
 
 if TYPE_CHECKING:
     from jumpstarter.exporter.lease_context import LeaseContext
 
 logger = logging.getLogger(__name__)
-
-HookType = Literal["before_lease", "after_lease"]
-HOOK_NAMES: dict[HookType, str] = {"before_lease": "beforeLease", "after_lease": "afterLease"}
 
 MAX_DRAIN_BYTES = 256 * 1024
 DRAIN_TIMEOUT_SECONDS = 2.0

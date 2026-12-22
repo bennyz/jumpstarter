@@ -258,6 +258,13 @@ terminated with `SIGTERM`, followed by `SIGKILL` if they do not exit within a
 second. The resulting failure is then handled according to the `onFailure` setting,
 exactly as if the script had exited with a non-zero exit code.
 
+### Hooks That Cannot Run
+
+If the exporter fails to run an `afterLease` hook at all, for example because the
+system is out of terminals, nobody knows what state the device is in. The exporter
+then reports `AFTER_LEASE_HOOK_FAILED` and takes no other lease until it is
+restarted.
+
 ## Stopping the Exporter
 
 On `SIGTERM`, `SIGINT` or `SIGQUIT`, a hook that is running gets `stopGrace`

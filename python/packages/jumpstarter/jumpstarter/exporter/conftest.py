@@ -2,11 +2,14 @@
 
 Everything the tests see is what the outside world sees: the controller's gRPC API, the
 session socket hooks are given, and one log that hooks and the board append to in order.
+
+The lab also holds every step of every lease against results(), from which lease_steps_test.py
+builds the lifetimes it checks. So those cannot be of leases that behave unlike real ones.
 """
 
 from collections import Counter
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -21,8 +24,50 @@ from jumpstarter.config.tls import TLSConfigV1Alpha1
 from jumpstarter.driver import Driver
 from jumpstarter.exporter.exporter import Exporter
 from jumpstarter.exporter.hooks import HookExecutor
+from jumpstarter.exporter.lease_steps import HookState, LeaseRecord, Step, StopMode
+from jumpstarter.exporter.lifecycle import Lifecycle
 
 TIMEOUT = 15
+
+RUNNING = HookState(LeaseHookPhase.RUNNING)
+SKIPPED = HookState(LeaseHookPhase.SKIPPED)
+SUCCEEDED = HookState(LeaseHookPhase.SUCCEEDED)
+
+
+def failed(on_failure: str) -> HookState:
+    return HookState(LeaseHookPhase.FAILED, on_failure=on_failure)
+
+
+OUTCOMES = [SKIPPED, SUCCEEDED, failed("warn"), failed("endLease"), failed("exit"), failed("")]
+
+
+def results(step: Step, record: LeaseRecord, *, resumable: bool, forced: bool) -> list[LeaseRecord]:
+    """What the record of a lease can be once a step was performed, or cut off by a forced stop."""
+    cut_off = [record] if forced else []
+    match step:
+        case Step.SET_UP | Step.CLEAN_UP:
+            hook = "before_lease" if step is Step.SET_UP else "after_lease"
+            if step is Step.CLEAN_UP and record.before_lease == RUNNING:
+                record = replace(record, before_lease=failed(""))
+            done = [replace(record, **{hook: state}) for state in OUTCOMES]
+            if resumable:
+                done += [replace(record, **{hook: state}, refused=True) for state in [RUNNING, *OUTCOMES]]
+            if forced:
+                cut_off += [record, replace(record, **{hook: RUNNING})]
+            return done + cut_off
+        case Step.RELEASE:
+            return [replace(record, release_requested=True), *cut_off]
+        case _:
+            return [record]
+
+
+def outline(record: LeaseRecord) -> LeaseRecord:
+    """A record without what next_step does not look at: attempts and messages."""
+
+    def state(hook: HookState | None) -> HookState | None:
+        return HookState(hook.phase, hook.on_failure) if hook is not None else None
+
+    return replace(record, before_lease=state(record.before_lease), after_lease=state(record.after_lease))
 
 
 @dataclass(kw_only=True)
@@ -87,6 +132,8 @@ class FakeController(jumpstarter_pb2_grpc.ControllerServiceServicer, router_pb2_
     released: list[str] = field(default_factory=list)
     bridged: list[str] = field(default_factory=list)
     """Tokens of the client connections the exporter opened to the router."""
+    disconnected: list[str] = field(default_factory=list)
+    """Those of them that have ended."""
     registrations: int = 0
     unregistered: int = 0
     ends_released_leases: bool = True
@@ -251,9 +298,14 @@ class FakeController(jumpstarter_pb2_grpc.ControllerServiceServicer, router_pb2_
                 await changed.wait()
 
     async def Stream(self, _request_iterator, context):  # ty: ignore[incompatible-method-override]
-        self.bridged.append(dict(context.invocation_metadata())["authorization"].removeprefix("Bearer "))
+        token = dict(context.invocation_metadata())["authorization"].removeprefix("Bearer ")
+        self.bridged.append(token)
         self.notify()
-        await sleep_forever()
+        try:
+            await sleep_forever()
+        finally:
+            self.disconnected.append(token)
+            self.notify()
 
     address: str = ""
 
@@ -380,8 +432,27 @@ class Lab:
             yield jumpstarter_pb2_grpc.ExporterServiceStub(channel)
 
 
+@pytest.fixture
+def surprises(monkeypatch) -> list[str]:
+    """What the steps of the test's leases did to their records that results() does not know of."""
+    found: list[str] = []
+    perform = Lifecycle._perform
+
+    async def observed(self, step, lease, disconnect_clients):
+        before = outline(lease.record)
+        try:
+            await perform(self, step, lease, disconnect_clients)
+        finally:
+            after, forced = outline(lease.record), self.inputs.latest.stop is StopMode.FORCE
+            if after not in results(step, before, resumable=lease.resumable, forced=forced):
+                found.append(f"{step.name} turned {before} into {after}")
+
+    monkeypatch.setattr(Lifecycle, "_perform", observed)
+    return found
+
+
 @pytest.fixture(params=[False, True], ids=["no-records", "records"])
-async def lab(request, tmp_path, monkeypatch, tls_server_credentials):
+async def lab(request, tmp_path, monkeypatch, tls_server_credentials, surprises):
     """A lab with a controller that keeps no hook records, and one that does."""
     monkeypatch.setenv("JUMPSTARTER_GRPC_INSECURE", "1")
     controller = FakeController(keeps_records=request.param)
@@ -395,3 +466,4 @@ async def lab(request, tmp_path, monkeypatch, tls_server_credentials):
         yield Lab(controller=controller, path=tmp_path)
     finally:
         await server.stop(grace=None)
+    assert surprises == []

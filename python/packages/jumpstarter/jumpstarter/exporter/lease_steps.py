@@ -10,9 +10,13 @@ record the controller kept, in which a hook that was cut off is still running.
 
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import Literal
 
 from jumpstarter.common import HOOK_WARNING_PREFIX, ExporterStatus, LeaseHookPhase
 from jumpstarter.config.exporter import MAX_HOOK_ATTEMPTS, HookInstanceConfigV1Alpha1
+
+HookType = Literal["before_lease", "after_lease"]
+HOOK_NAMES: dict[HookType, str] = {"before_lease": "beforeLease", "after_lease": "afterLease"}
 
 
 class StopMode(IntEnum):
@@ -72,6 +76,11 @@ class LeaseRecord:
     def setup_gave_up(self) -> bool:
         return self.before_lease is not None and self.before_lease.gives_up_lease
 
+    @property
+    def board_is_unknown(self) -> bool:
+        """Whether cleanup failed in a way that its onFailure does not cover."""
+        return self.after_lease is not None and self.after_lease.failed and not self.after_lease.gives_up_lease
+
 
 class Step(IntEnum):
     """The steps of a lease, in order. Any of them can be left out."""
@@ -118,19 +127,27 @@ def next_step(record: LeaseRecord, *, held: bool, end_session: bool, stop: StopM
     return Step.HOLD
 
 
-def start_hook(name: str, cut_off: HookState | None, config: HookInstanceConfigV1Alpha1 | None) -> HookState:
-    """The state a hook enters when its turn comes: running, or finished if it is not to run.
-
-    cut_off: the state an exporter restart left it in, if it had started
-    """
+def start_hook(
+    hook: HookType, record: LeaseRecord, config: HookInstanceConfigV1Alpha1 | None, *, has_client: bool
+) -> HookState:
+    """The state a hook enters when its turn comes: running, or finished if it is not to run."""
+    cut_off: HookState | None = getattr(record, hook)
     attempts = cut_off.attempts if cut_off is not None else 0
+
+    def skipped(why: str) -> HookState:
+        return HookState(LeaseHookPhase.SKIPPED, message=why, attempts=max(attempts, 1))
+
+    if hook == "after_lease" and record.setup_gave_up:
+        return skipped("beforeLease hook failed")
+    if hook == "after_lease" and not has_client:
+        return skipped("no client used the lease")
     if config is None:
-        message = f"no {name} hook configured"
-        return HookState(LeaseHookPhase.SKIPPED, message=message, attempts=max(attempts, 1))
+        return skipped(f"no {HOOK_NAMES[hook]} hook configured")
     if cut_off is None or (config.on_interrupt == "rerun" and attempts < MAX_HOOK_ATTEMPTS):
         return HookState(LeaseHookPhase.RUNNING, attempts=attempts + 1)
     cause = "an exporter restart" if attempts == 1 else f"{attempts} exporter restarts"
-    return HookState(LeaseHookPhase.FAILED, config.on_failure, f"{name} hook was cut off by {cause}", attempts)
+    message = f"{HOOK_NAMES[hook]} hook did not finish: it was cut off by {cause}"
+    return HookState(LeaseHookPhase.FAILED, config.on_failure, message, attempts)
 
 
 def reported_status(record: LeaseRecord) -> tuple[ExporterStatus, str]:

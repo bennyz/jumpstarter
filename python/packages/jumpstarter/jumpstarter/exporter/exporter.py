@@ -42,11 +42,11 @@ from jumpstarter.config.exporter import (
 )
 from jumpstarter.config.tls import TLSConfigV1Alpha1
 from jumpstarter.exporter.hook_record import update_request
-from jumpstarter.exporter.hooks import HOOK_NAMES, HookExecutor, HookType
+from jumpstarter.exporter.hooks import HookExecutor
 from jumpstarter.exporter.inputs import InputBuffer, Inputs, LeaseKey
 from jumpstarter.exporter.lease_context import LeaseContext
-from jumpstarter.exporter.lease_steps import HookState, StopMode
-from jumpstarter.exporter.lifecycle import Lifecycle, OpenSession
+from jumpstarter.exporter.lease_steps import HOOK_NAMES, HookState, HookType, StopMode
+from jumpstarter.exporter.lifecycle import DisconnectClients, Lifecycle, OpenSession
 from jumpstarter.exporter.metrics_stream import MetricsStreamClient
 from jumpstarter.exporter.session import Session
 from jumpstarter.exporter.telemetry import TelemetryLogHandler
@@ -382,6 +382,11 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         Not with exit_on_lease_end: the runtime the lease uses goes away with the process.
         """
         return self.hook_executor is not None and not self.exit_on_lease_end
+
+    @property
+    def standalone(self) -> bool:
+        """Whether it runs without a controller, and serves the one client that connects over TCP."""
+        return self._standalone
 
     def hook_config(self, hook: HookType) -> HookInstanceConfigV1Alpha1 | None:
         return getattr(self.hook_executor.config, hook) if self.hook_executor is not None else None
@@ -1013,18 +1018,24 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         logger.info("Session closed")
 
     @asynccontextmanager
-    async def _lease_session(self, lease: LeaseContext, *, reset_device: bool) -> AsyncGenerator[None]:
+    async def _lease_session(
+        self, lease: LeaseContext, *, reset_device: bool
+    ) -> AsyncGenerator[DisconnectClients]:
         """Open a session for the lease and let clients connect to it through the router."""
         assert self._tg is not None
         async with self.session_for_lease(reset_device=reset_device) as (session, socket_path, hook_socket_path):
             self._attach(lease, session, socket_path, hook_socket_path)
             closed = Event()
             clients = await self._tg.start(self._accept_clients, lease, closed)
-            try:
-                yield
-            finally:
+
+            async def disconnect_clients() -> None:
                 clients.cancel()
                 await closed.wait()
+
+            try:
+                yield disconnect_clients
+            finally:
+                await disconnect_clients()
 
     def _attach(self, lease: LeaseContext, session: Session, socket_path: str, hook_socket_path: str) -> None:
         lease.session, lease.socket_path, lease.hook_socket_path = session, socket_path, hook_socket_path
@@ -1187,7 +1198,10 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         reset_device: bool,
         tls_credentials: grpc.ServerCredentials | None,
         interceptors: list | None,
-    ) -> AsyncGenerator[None]:
+    ) -> AsyncGenerator[DisconnectClients]:
+        async def leave_clients_connected() -> None:
+            """They connect to the session itself, until it closes."""
+
         with (
             TemporarySocket() as hook_path,
             Session(
@@ -1205,4 +1219,4 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                 tls_credentials=tls_credentials,
                 interceptors=interceptors,
             ):
-                yield
+                yield leave_clients_connected

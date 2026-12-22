@@ -9,6 +9,7 @@ hook on record before it starts, and its outcome before anything else happens.
 """
 
 import logging
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, assert_never
@@ -16,11 +17,13 @@ from typing import TYPE_CHECKING, Protocol, assert_never
 from anyio import move_on_after
 
 from jumpstarter.common import ExporterStatus, LeaseHookPhase
-from jumpstarter.exporter.hooks import HOOK_NAMES, HookExecutionError, HookType
+from jumpstarter.exporter.hooks import HookExecutionError
 from jumpstarter.exporter.inputs import Inputs, LeaseKey
 from jumpstarter.exporter.lease_context import LeaseContext
 from jumpstarter.exporter.lease_steps import (
+    HOOK_NAMES,
     HookState,
+    HookType,
     LeaseRecord,
     Step,
     StopMode,
@@ -39,8 +42,12 @@ _FAILURE_SHOWN_FOR = 1.0
 """Seconds a client that polls the status gets to see why its lease is about to end."""
 
 
+DisconnectClients = Callable[[], Awaitable[None]]
+"""Ends the clients' connections to a session, and takes no new ones."""
+
+
 class OpenSession(Protocol):
-    def __call__(self, lease: LeaseContext, *, reset_device: bool) -> AbstractAsyncContextManager[None]:
+    def __call__(self, lease: LeaseContext, *, reset_device: bool) -> AbstractAsyncContextManager[DisconnectClients]:
         """Open the session a lease is served through; leaving it closes everything that used it."""
         ...
 
@@ -62,6 +69,9 @@ class Lifecycle:
             if self.exporter.exit_on_lease_end:
                 self.exporter.drain()
             await self._run_lease(lease)
+            if lease.record.board_is_unknown:
+                logger.error("Taking no other lease until a restart: cleanup after lease %s broke off", lease.key.name)
+                await self.inputs.wait_until(lambda inputs: inputs.stop is not StopMode.NONE)
             clear_log_context()
             set_log_context(exporter=self.exporter.exporter_name)
             lease = await self._next_lease(lease.key)
@@ -110,11 +120,11 @@ class Lifecycle:
     async def _run_lease(self, lease: LeaseContext) -> None:
         if (first := self._next_step(lease)) is Step.CLOSE:
             return
-        async with self.open_session(lease, reset_device=first is Step.SET_UP):
+        async with self.open_session(lease, reset_device=first is Step.SET_UP) as disconnect_clients:
             while (step := self._next_step(lease)) is not Step.CLOSE:
                 logger.info("Lease %s: %s", lease.key.name, step.name)
                 async with self.inputs.cancel_when(lambda inputs: inputs.stop is StopMode.FORCE):
-                    await self._perform(step, lease)
+                    await self._perform(step, lease, disconnect_clients)
             logger.info("Lease %s: %s", lease.key.name, step.name)
 
     def _next_step(self, lease: LeaseContext) -> Step:
@@ -127,7 +137,7 @@ class Lifecycle:
             resumable=lease.resumable,
         )
 
-    async def _perform(self, step: Step, lease: LeaseContext) -> None:
+    async def _perform(self, step: Step, lease: LeaseContext, disconnect_clients: DisconnectClients) -> None:
         match step:
             case Step.SET_UP:
                 await self._run_hook(lease, "before_lease")
@@ -135,6 +145,9 @@ class Lifecycle:
                 await self._report(lease)
                 await self._while_next_step_is(step, lease)
             case Step.CLEAN_UP:
+                # Cleanup can reset the board. A client that ended its session stays, to see how it goes.
+                if self.inputs.latest.stopping or not self.inputs.latest.holds(lease.key):
+                    await disconnect_clients()
                 await self._close_setup(lease)
                 await self._run_hook(lease, "after_lease")
                 await self._report(lease)
@@ -166,7 +179,12 @@ class Lifecycle:
 
     async def _run_hook(self, lease: LeaseContext, hook: HookType) -> None:
         self._update_client(lease)
-        state = self._start_hook(lease, hook)
+        name = HOOK_NAMES[hook]
+        has_client = lease.client_name != "" or self.exporter.standalone
+        state = start_hook(hook, lease.record, self.exporter.hook_config(hook), has_client=has_client)
+        if getattr(lease.record, hook) is not None:
+            outcome = state.message if state.finished else f"starting attempt {state.attempts}"
+            logger.warning("%s hook of lease %s was cut off by an exporter restart: %s", name, lease.key.name, outcome)
         if not await self._record(lease, hook, state):
             return
         if not state.finished:
@@ -174,19 +192,11 @@ class Lifecycle:
             state = replace(await self._hook_outcome(lease, hook), attempts=state.attempts)
             await self._record(lease, hook, state)
         if state.on_failure == "exit":
+            await self._report(lease)
+            # Not to the session, whose client still has to see why.
+            message = f"Exporter shutting down due to {name} hook failure"
+            await self.exporter.report_status(ExporterStatus.OFFLINE, message)
             self.exporter.stop(wait_for_lease_exit=True, should_unregister=True, exit_code=1)
-
-    def _start_hook(self, lease: LeaseContext, hook: HookType) -> HookState:
-        if hook == "after_lease" and lease.record.setup_gave_up:
-            return HookState(LeaseHookPhase.SKIPPED, message="beforeLease hook failed")
-        cut_off: HookState | None = getattr(lease.record, hook)
-        state = start_hook(HOOK_NAMES[hook], cut_off, self.exporter.hook_config(hook))
-        if cut_off is not None:
-            outcome = f"starting attempt {state.attempts}" if not state.finished else state.message
-            logger.warning(
-                "%s hook of lease %s was cut off by an exporter restart: %s", HOOK_NAMES[hook], lease.key.name, outcome
-            )
-        return state
 
     async def _close_setup(self, lease: LeaseContext) -> None:
         """Mark a setup that was cut off as failed; cleanup can start only after setup has finished.

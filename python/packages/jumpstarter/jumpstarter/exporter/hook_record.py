@@ -6,8 +6,7 @@ from typing import Self
 from jumpstarter_protocol import jumpstarter_pb2
 
 from jumpstarter.common import LeaseHookPhase
-from jumpstarter.exporter.hooks import HookType
-from jumpstarter.exporter.lease_steps import HookState, LeaseRecord
+from jumpstarter.exporter.lease_steps import HookState, HookType, LeaseRecord
 
 _FAILURE_ACTIONS = {
     "": jumpstarter_pb2.LEASE_HOOK_FAILURE_ACTION_UNSPECIFIED,

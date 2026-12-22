@@ -1,5 +1,6 @@
 """What the exporter has been told: its lease, the end of a session, a request to stop."""
 
+import logging
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -9,6 +10,8 @@ from jumpstarter_protocol import jumpstarter_pb2
 
 from jumpstarter.exporter.hook_record import HookRecord
 from jumpstarter.exporter.lease_steps import StopMode
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -21,12 +24,18 @@ class LeaseKey:
     number: int = 0
     """Counts assignments, which tells a name that is assigned again apart without a UID."""
 
+    def __str__(self) -> str:
+        return self.name
+
 
 @dataclass(frozen=True)
 class Assignment:
     key: LeaseKey
     client_name: str = ""
     context: Mapping[str, str] = field(default_factory=dict)
+
+    def __str__(self) -> str:
+        return f"{self.key} (client {self.client_name})"
 
 
 @dataclass(frozen=True)
@@ -113,6 +122,10 @@ class InputBuffer:
             self.release()
 
     def _publish(self, **changes) -> None:
-        self.latest = replace(self.latest, **changes)
+        before, self.latest = self.latest, replace(self.latest, **changes)
+        for name in changes:
+            old, new = getattr(before, name), getattr(self.latest, name)
+            if old != new:
+                logger.info("Input %s: %s -> %s", name, old, new)
         changed, self._changed = self._changed, Event()
         changed.set()

@@ -1,5 +1,7 @@
 """The lifecycle of an exporter and its leases, seen from outside. See the lab in conftest.py."""
 
+import logging
+
 import grpc
 import pytest
 from anyio import create_task_group, fail_after, sleep
@@ -32,6 +34,27 @@ async def test_hooks_bracket_a_lease_and_leave_the_exporter_available(lab):
         lab.controller.assign("B")
         await lab.controller.status(ExporterStatus.LEASE_READY)
     assert lab.controller.released == []
+
+
+async def test_log_says_what_each_step_was_based_on(lab, caplog):
+    caplog.set_level(logging.INFO, logger="jumpstarter.exporter")
+    async with lab.idle(lab.exporter(lab.hooks())):
+        lab.controller.assign("A")
+        await lab.controller.status(ExporterStatus.LEASE_READY)
+        lab.controller.end_lease()
+        await lab.event("close")
+    messages = [record.getMessage() for record in caplog.records]
+    steps = [message for message in messages if message.startswith("Lease A: ")]
+    assert [step.split(" (")[0] for step in steps] == [
+        "Lease A: SET_UP",
+        "Lease A: SERVE",
+        "Lease A: CLEAN_UP",
+        "Lease A: CLOSE",
+    ]
+    assert "before=SUCCEEDED after=None held=False end_session=False stop=NONE" in steps[2]
+    assert messages.index("Input assignment: A (client client) -> None") < messages.index(steps[2])
+    changes = [message for message in messages if message.startswith("Input ")]
+    assert len(changes) == len(set(changes))
 
 
 async def test_lease_without_hooks_is_served(lab):

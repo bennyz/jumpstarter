@@ -25,6 +25,9 @@ class HookRecord:
     hooks: LeaseRecord
     """Empty if no hook was started for the lease."""
 
+    def __str__(self) -> str:
+        return f"{self.lease_name or '-'} {self.hooks}"
+
     @classmethod
     def from_proto(cls, record: jumpstarter_pb2.LeaseHooks) -> Self:
         hooks = LeaseRecord(

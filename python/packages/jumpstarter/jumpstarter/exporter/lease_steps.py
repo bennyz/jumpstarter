@@ -30,6 +30,9 @@ class StopMode(IntEnum):
     FORCE = 3
     """At once: the stop grace is over, or the exporter was told to stop a second time."""
 
+    def __str__(self) -> str:
+        return self.name
+
 
 @dataclass(frozen=True)
 class HookState:
@@ -41,6 +44,12 @@ class HookState:
     message: str = ""
     attempts: int = 1
     """Times it was started; more than one if an exporter restart cut it off."""
+
+    def __str__(self) -> str:
+        details = [self.on_failure] if self.on_failure else []
+        if self.attempts > 1:
+            details.append(f"attempt {self.attempts}")
+        return f"{self.phase.name}({', '.join(details)})" if details else self.phase.name
 
     @property
     def finished(self) -> bool:
@@ -71,6 +80,10 @@ class LeaseRecord:
     release_requested: bool = False
     refused: bool = False
     """The controller did not take a change to the record, so the lease is no longer this exporter's."""
+
+    def __str__(self) -> str:
+        flags = [flag for flag in ("release_requested", "refused") if getattr(self, flag)]
+        return " ".join([f"before={self.before_lease}", f"after={self.after_lease}", *flags])
 
     @property
     def setup_gave_up(self) -> bool:

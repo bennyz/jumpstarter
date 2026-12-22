@@ -122,10 +122,10 @@ class Lifecycle:
             return
         async with self.open_session(lease, reset_device=first is Step.SET_UP) as disconnect_clients:
             while (step := self._next_step(lease)) is not Step.CLOSE:
-                logger.info("Lease %s: %s", lease.key.name, step.name)
+                self._log_step(step, lease)
                 async with self.inputs.cancel_when(lambda inputs: inputs.stop is StopMode.FORCE):
                     await self._perform(step, lease, disconnect_clients)
-            logger.info("Lease %s: %s", lease.key.name, step.name)
+            self._log_step(step, lease)
 
     def _next_step(self, lease: LeaseContext) -> Step:
         inputs = self.inputs.latest
@@ -135,6 +135,20 @@ class Lifecycle:
             end_session=inputs.end_session == lease.key,
             stop=inputs.stop,
             resumable=lease.resumable,
+        )
+
+    def _log_step(self, step: Step, lease: LeaseContext) -> None:
+        """Log the step with everything that next_step based it on."""
+        inputs = self.inputs.latest
+        logger.info(
+            "Lease %s: %s (%s held=%s end_session=%s stop=%s resumable=%s)",
+            lease.key.name,
+            step.name,
+            lease.record,
+            inputs.holds(lease.key),
+            inputs.end_session == lease.key,
+            inputs.stop,
+            lease.resumable,
         )
 
     async def _perform(self, step: Step, lease: LeaseContext, disconnect_clients: DisconnectClients) -> None:

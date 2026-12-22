@@ -104,6 +104,13 @@ stateDiagram-v2
 An exporter that restarts goes on with the step that its lease needs, see
 [Exporter Restarts](#exporter-restarts).
 
+The exporter logs what it is told, and each step with everything it was based on:
+
+```text
+Input assignment: demo (client alice) -> None
+Lease demo: CLEAN_UP (before=SUCCEEDED after=None held=False end_session=False stop=NONE resumable=True)
+```
+
 ## Configuration
 
 Hooks are configured in the `hooks` section of the {term}`exporter config` file:

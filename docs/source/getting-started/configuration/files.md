@@ -141,6 +141,7 @@ motd: | # Optional message of the day shown to clients when they enter a shell
   Welcome to myexporter!
   Open the console with: j serial console
 statusStreamRetryTimeout: 1800 # Retry time after Status fails or ends (default: 1800s)
+stopGrace: 25 # Time for running hooks to finish when the exporter is told to stop (default: 25s)
 exitOnLeaseEnd: false # Exit after one lease instead of waiting for the next (default: false)
 export: # Configure drivers to expose to the clients
   power:

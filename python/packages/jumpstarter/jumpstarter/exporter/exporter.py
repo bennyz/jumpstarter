@@ -35,13 +35,17 @@ from jumpstarter.common.exceptions import CertificateDiscoveryError
 from jumpstarter.common.streams import connect_router_stream
 from jumpstarter.common.telemetry_token import TelemetryCredential
 from jumpstarter.config.env import JMP_GRPC_INSECURE, JUMPSTARTER_GRPC_INSECURE
-from jumpstarter.config.exporter import DEFAULT_STATUS_STREAM_RETRY_TIMEOUT, HookInstanceConfigV1Alpha1
+from jumpstarter.config.exporter import (
+    DEFAULT_STATUS_STREAM_RETRY_TIMEOUT,
+    DEFAULT_STOP_GRACE,
+    HookInstanceConfigV1Alpha1,
+)
 from jumpstarter.config.tls import TLSConfigV1Alpha1
 from jumpstarter.exporter.hook_record import update_request
 from jumpstarter.exporter.hooks import HOOK_NAMES, HookExecutor, HookType
-from jumpstarter.exporter.inputs import InputBuffer, LeaseKey, StopMode
+from jumpstarter.exporter.inputs import InputBuffer, Inputs, LeaseKey
 from jumpstarter.exporter.lease_context import LeaseContext
-from jumpstarter.exporter.lease_steps import HookState
+from jumpstarter.exporter.lease_steps import HookState, StopMode
 from jumpstarter.exporter.lifecycle import Lifecycle, OpenSession
 from jumpstarter.exporter.metrics_stream import MetricsStreamClient
 from jumpstarter.exporter.session import Session
@@ -260,6 +264,9 @@ class Exporter(AsyncContextManagerMixin, Metadata):
     status_stream_retry_timeout: float = DEFAULT_STATUS_STREAM_RETRY_TIMEOUT
     """Maximum seconds without a Status item after an error or stream EOF."""
 
+    stop_grace: float = DEFAULT_STOP_GRACE
+    """Seconds that what is running may go on once the exporter is to stop without waiting for its lease."""
+
     token: str = field(default="")
     """Bearer token used to authenticate with the telemetry service.
 
@@ -380,7 +387,10 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         return getattr(self.hook_executor.config, hook) if self.hook_executor is not None else None
 
     def stop(self, wait_for_lease_exit=False, should_unregister=False, exit_code: int | None = None):
-        """Signal the exporter to stop. A lease it serves is cleaned up first.
+        """Signal the exporter to stop. A lease it serves is cleaned up first, or left to the next process.
+
+        What is running gets stop_grace seconds to end. A second request to stop
+        without waiting for the lease cuts it off.
 
         Args:
             wait_for_lease_exit (bool): If True, wait for the current lease to
@@ -391,8 +401,11 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         if exit_code is not None:
             self._exit_code = exit_code
         self._unregister = should_unregister
-        # A standalone exporter has no controller that could end its lease.
-        mode = StopMode.DRAIN if wait_for_lease_exit and not self._standalone else StopMode.NOW
+        if wait_for_lease_exit:
+            # A standalone exporter has no controller that could end its lease.
+            mode = StopMode.NOW if self._standalone else StopMode.DRAIN
+        else:
+            mode = StopMode.FORCE if self.inputs.latest.stopping else StopMode.NOW
         logger.info("Stopping exporter (%s, unregister=%s)", mode.name, should_unregister)
         self.inputs.request_stop(mode)
 
@@ -801,7 +814,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         if self._standalone:
             logger.debug("Updated status to %s: %s (standalone, no controller)", status, message)
             return
-        if status == ExporterStatus.AVAILABLE and self.inputs.latest.stop is not None:
+        if status == ExporterStatus.AVAILABLE and self.inputs.latest.stop is not StopMode.NONE:
             logger.debug("Not reporting %s: the exporter is stopping and takes no other lease", status)
             return
 
@@ -822,9 +835,13 @@ class Exporter(AsyncContextManagerMixin, Metadata):
     async def record_hook(self, key: LeaseKey, hook: HookType, state: HookState) -> bool:
         """Write a hook's state to the controller's record; False if it was refused or given up on.
 
-        Tries for as long as the controller cannot store it. An exporter that is told to
-        stop does not try again: the next process goes on from what is on record.
+        Tries for as long as the controller cannot store it, or until the stop grace is over.
+        Once the exporter is stopping it does not try to record a start, as the hook is not to run.
         """
+
+        def is_pointless(inputs: Inputs) -> bool:
+            return inputs.stopping and not state.finished
+
         request = update_request(key.name, key.uid, hook, state)
         description = f"{HOOK_NAMES[hook]} hook of lease {key.name} as {state.phase.name.lower()}"
         attempt = 0
@@ -838,9 +855,9 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                     logger.warning("Controller refused to record %s: %s", description, error.details())
                     return False
                 logger.warning("Could not record %s, attempt %d: %s", description, attempt + 1, error)
-            async with self.inputs.cancel_when(lambda inputs: inputs.stopping):
+            async with self.inputs.cancel_when(is_pointless):
                 await sleep(_rpc_backoff(attempt))
-            if self.inputs.latest.stopping:
+            if is_pointless(self.inputs.latest):
                 logger.warning("Giving up on recording %s: the exporter is stopping", description)
                 return False
             attempt += 1
@@ -1061,7 +1078,10 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         async def run() -> None:
             with CancelScope(shield=True):
                 try:
-                    await Lifecycle(self, open_session).run()
+                    async with create_task_group() as shielded:
+                        shielded.start_soon(self._limit_stop_grace)
+                        await Lifecycle(self, open_session).run()
+                        shielded.cancel_scope.cancel()
                 finally:
                     finished.set()
 
@@ -1071,6 +1091,12 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                 await finished.wait()
             finally:
                 self.inputs.request_stop(StopMode.NOW)
+
+    async def _limit_stop_grace(self) -> None:
+        await self.inputs.wait_until(lambda inputs: inputs.stopping)
+        await sleep(self.stop_grace)
+        logger.warning("Cutting off what is still running %gs after the request to stop", self.stop_grace)
+        self.inputs.request_stop(StopMode.FORCE)
 
     async def serve(self):
         """Serve the exporter, handling leases until stopped."""

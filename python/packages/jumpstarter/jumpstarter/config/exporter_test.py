@@ -118,6 +118,16 @@ def test_status_stream_retry_timeout_config():
         })
 
 
+@pytest.mark.anyio
+async def test_stop_grace_reaches_the_exporter():
+    config = ExporterConfigV1Alpha1.model_validate({
+        "metadata": {"namespace": "default", "name": "test"},
+        "stopGrace": 8,
+    })
+    async with config.create_exporter(standalone=True) as exporter:
+        assert exporter.stop_grace == 8
+
+
 def test_exporter_config_with_motd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(ExporterConfigV1Alpha1, "BASE_PATH", tmp_path)
 

@@ -23,6 +23,7 @@ from jumpstarter.exporter.lease_steps import (
     HookState,
     LeaseRecord,
     Step,
+    StopMode,
     next_step,
     reported_status,
     start_hook,
@@ -54,7 +55,7 @@ class Lifecycle:
 
     async def run(self) -> None:
         """Serve one lease after the other until the exporter is told to stop."""
-        await self.inputs.wait_until(lambda inputs: inputs.assignment_known or inputs.stop is not None)
+        await self.inputs.wait_until(lambda inputs: inputs.assignment_known or inputs.stop is not StopMode.NONE)
         lease = self._lease_left_behind() or await self._next_lease(None)
         while lease is not None:
             logger.info("Starting on lease %s", lease.key.name)
@@ -82,12 +83,13 @@ class Lifecycle:
         """Wait for a lease other than the last one; None if the exporter is to stop."""
 
         def idle(inputs: Inputs) -> bool:
-            return inputs.stop is None and (inputs.assignment is None or inputs.assignment.key == last)
+            is_new = inputs.assignment is not None and inputs.assignment.key != last
+            return inputs.stop is StopMode.NONE and not is_new
 
         if idle(self.inputs.latest) and self.exporter.status != ExporterStatus.AVAILABLE:
             await self.exporter.report_status(ExporterStatus.AVAILABLE, "Available for new lease")
         inputs = await self.inputs.wait_until(lambda inputs: not idle(inputs))
-        if inputs.stop is not None or inputs.assignment is None:
+        if inputs.stop is not StopMode.NONE or inputs.assignment is None:
             return None
         key, client_name = inputs.assignment.key, inputs.assignment.client_name
         # The lease's own context comes first, so it cannot replace the names below.
@@ -111,7 +113,8 @@ class Lifecycle:
         async with self.open_session(lease, reset_device=first is Step.SET_UP):
             while (step := self._next_step(lease)) is not Step.CLOSE:
                 logger.info("Lease %s: %s", lease.key.name, step.name)
-                await self._perform(step, lease)
+                async with self.inputs.cancel_when(lambda inputs: inputs.stop is StopMode.FORCE):
+                    await self._perform(step, lease)
             logger.info("Lease %s: %s", lease.key.name, step.name)
 
     def _next_step(self, lease: LeaseContext) -> Step:
@@ -120,7 +123,7 @@ class Lifecycle:
             lease.record,
             held=inputs.holds(lease.key),
             end_session=inputs.end_session == lease.key,
-            stopping=inputs.stopping,
+            stop=inputs.stop,
             resumable=lease.resumable,
         )
 
@@ -168,9 +171,7 @@ class Lifecycle:
             return
         if not state.finished:
             await self._report(lease)
-            state = replace(await self._execute_hook(lease, hook), attempts=state.attempts)
-            if not state.finished:
-                return
+            state = replace(await self._hook_outcome(lease, hook), attempts=state.attempts)
             await self._record(lease, hook, state)
         if state.on_failure == "exit":
             self.exporter.stop(wait_for_lease_exit=True, should_unregister=True, exit_code=1)
@@ -210,18 +211,8 @@ class Lifecycle:
         lease.record = replace(lease.record, refused=True)
         return False
 
-    async def _execute_hook(self, lease: LeaseContext, hook: HookType) -> HookState:
-        """Run the hook's script. Stopping the exporter cuts setup off, but lets cleanup finish."""
-        if hook == "after_lease":
-            return await self._hook_outcome(lease, hook)
-        state = HookState(LeaseHookPhase.RUNNING)
-        async with self.inputs.cancel_when(lambda inputs: inputs.stopping):
-            state = await self._hook_outcome(lease, hook)
-        if not state.finished:
-            logger.warning("%s hook of lease %s cut off: the exporter is stopping", HOOK_NAMES[hook], lease.key.name)
-        return state
-
     async def _hook_outcome(self, lease: LeaseContext, hook: HookType) -> HookState:
+        """Run the hook's script."""
         executor = self.exporter.hook_executor
         assert executor is not None
         try:

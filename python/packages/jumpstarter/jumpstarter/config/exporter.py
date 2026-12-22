@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 DEFAULT_STATUS_STREAM_RETRY_TIMEOUT = 30 * 60.0
+DEFAULT_STOP_GRACE = 25.0
 
 MAX_HOOK_ATTEMPTS = 3
 """Times a hook is started before being cut off by an exporter restart counts as a failure."""
@@ -218,6 +219,15 @@ class ExporterConfigV1Alpha1(BaseModel):
             "Seconds to retry after the controller Status stream fails or ends without a new item "
             "(default: 1800). On expiry, the exporter exits with status 75 so a service "
             "manager can restart it."
+        ),
+    )
+    stop_grace: float = Field(
+        default=DEFAULT_STOP_GRACE,
+        gt=0,
+        alias="stopGrace",
+        description=(
+            "Seconds that running hooks get to finish when the exporter is told to stop (default: 25). "
+            "Keep it below the stop timeout of the service manager."
         ),
     )
     exit_on_lease_end: bool = Field(
@@ -449,6 +459,7 @@ class ExporterConfigV1Alpha1(BaseModel):
                 motd=self.motd,
                 exit_on_lease_end=self.exit_on_lease_end,
                 status_stream_retry_timeout=self.status_stream_retry_timeout,
+                stop_grace=self.stop_grace,
                 on_token_rotated=token_rotated,
             )
             # Initialize the exporter (registration, etc.)

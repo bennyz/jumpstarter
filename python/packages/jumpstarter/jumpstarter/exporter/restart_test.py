@@ -93,7 +93,7 @@ async def test_next_lease_waits_for_the_cleanup_the_last_process_left(lab):
 
 
 async def test_setup_that_a_stop_cut_off_runs_again(lab):
-    async with lab.idle(lab.exporter(lab.hooks(before=lab.gate("setup")))) as run:
+    async with lab.idle(lab.exporter(lab.hooks(before=lab.gate("setup")), stop_grace=0.2)) as run:
         lab.controller.assign("A")
         await lab.event("setup waits")
         run.exporter.stop(should_unregister=True)
@@ -104,6 +104,35 @@ async def test_setup_that_a_stop_cut_off_runs_again(lab):
         await lab.controller.status(ExporterStatus.LEASE_READY)
         assert lab.events() == ["reset", "before A"]
         assert lab.controller.recorded() == [("before_lease", "SUCCEEDED", 2)]
+
+
+async def test_cleanup_that_a_stop_cut_off_runs_again(lab):
+    async with lab.idle(lab.exporter(lab.hooks(after=lab.gate("cleanup")), stop_grace=0.2)) as run:
+        lab.controller.assign("A")
+        await lab.controller.status(ExporterStatus.LEASE_READY)
+        lab.controller.end_lease()
+        await lab.event("cleanup waits")
+        run.exporter.stop(should_unregister=True)
+        await run.finished()
+    assert lab.controller.owes_cleanup()
+    async with lab.idle(lab.exporter(lab.hooks())):
+        await lab.event("close")
+        assert lab.events() == ["after A", "close"]
+        assert lab.controller.recorded()[1:] == [("after_lease", "SUCCEEDED", 2)]
+
+
+async def test_outcome_of_a_hook_is_recorded_within_the_stop_grace(lab, quick_retries):
+    async with lab.idle(lab.exporter(lab.hooks(before=lab.gate("setup")))) as run:
+        lab.controller.assign("A")
+        await lab.event("setup waits")
+        lab.controller.fail("UpdateLeaseHooks", grpc.StatusCode.UNAVAILABLE)
+        calls = lab.controller.calls["UpdateLeaseHooks"]
+        run.exporter.stop(should_unregister=True)
+        lab.open_gate("setup")
+        await lab.controller.until(lambda: lab.controller.calls["UpdateLeaseHooks"] > calls + 1)
+        lab.controller.recover("UpdateLeaseHooks")
+        await run.finished()
+    assert lab.controller.recorded() == [("before_lease", "SUCCEEDED", 1)]
 
 
 async def test_cleanup_that_is_running_finishes_before_a_stop(lab):

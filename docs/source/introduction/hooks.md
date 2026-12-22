@@ -258,13 +258,28 @@ terminated with `SIGTERM`, followed by `SIGKILL` if they do not exit within a
 second. The resulting failure is then handled according to the `onFailure` setting,
 exactly as if the script had exited with a non-zero exit code.
 
+## Stopping the Exporter
+
+On `SIGTERM`, `SIGINT` or `SIGQUIT`, a hook that is running gets `stopGrace`
+seconds to finish. They count from the signal, and a hook that follows shares them.
+What is still running after that is cut off, in the same way as on a timeout. A
+second signal cuts it off at once, unless it arrives within a second of the first,
+as service managers can signal the exporter twice.
+
+`stopGrace` is 25 seconds by default and is set in the
+[exporter config](../getting-started/configuration/files.md). Keep it below the stop
+timeout of the service manager: `TimeoutStopSec=` in a systemd unit (90 seconds by
+default), `StopTimeout=` in a Quadlet unit (10 seconds by default) or
+`terminationGracePeriodSeconds` in Kubernetes (30 seconds by default).
+
+To let the current lease end first, send `SIGHUP` instead.
+
 ## Exporter Restarts
 
 Hooks belong to the {term}`lease`, not to the exporter process. When the exporter
 stops during a lease (on `SIGTERM`, `SIGINT` or `SIGQUIT`, after losing the
 controller, or in a crash), the lease stays, and the exporter goes on with it when
-it starts again. Client connections drop, a running `beforeLease` hook is
-stopped, and `afterLease` does not run yet.
+it starts again. Client connections drop, and `afterLease` does not run yet.
 
 What the restarted exporter does depends on how far the hooks got:
 
@@ -279,8 +294,6 @@ What the restarted exporter does depends on how far the hooks got:
 The controller gives the exporter no new lease until the `afterLease` hook it
 still owes is done, so cleanup never runs on a device that someone else uses.
 
-To let the current lease end before the exporter stops, send `SIGHUP` instead.
-
 ### Hooks Cut Off by a Restart
 
 A hook that was running when the exporter stopped may have done any part of its
@@ -292,12 +305,6 @@ work. `onInterrupt` says what to do with it:
 - `fail`: do not run it again. It fails, and `onFailure` applies. Use this for a
   hook that must not run twice.
 
-An `afterLease` hook that is running when the exporter is told to stop is allowed
-to finish first. Give the service manager a stop timeout longer than the hook's
-`timeout`: `TimeoutStopSec=` in a systemd unit (90 seconds by default),
-`StopTimeout=` in a Quadlet unit (10 seconds by default) or
-`terminationGracePeriodSeconds` in Kubernetes (30 seconds by default).
-
 ### Requirements
 
 The controller must keep a record of each lease's hooks; it is in
@@ -307,7 +314,8 @@ cannot be reached.
 
 With a controller that keeps no such record, or with `exitOnLeaseEnd`, an exporter
 that stops during a lease runs the `afterLease` hook first, and one that starts
-during a lease runs the `beforeLease` hook.
+during a lease runs the `beforeLease` hook. The `afterLease` hook only gets what is
+left of `stopGrace`, which is nothing after a `beforeLease` hook that took all of it.
 
 ```{note}
 Going on with a lease does not reset the device, but some drivers do not keep it

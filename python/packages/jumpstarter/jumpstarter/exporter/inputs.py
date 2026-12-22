@@ -3,12 +3,12 @@
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from enum import IntEnum
 
 from anyio import Event, create_task_group
 from jumpstarter_protocol import jumpstarter_pb2
 
 from jumpstarter.exporter.hook_record import HookRecord
+from jumpstarter.exporter.lease_steps import StopMode
 
 
 @dataclass(frozen=True)
@@ -29,13 +29,6 @@ class Assignment:
     context: Mapping[str, str] = field(default_factory=dict)
 
 
-class StopMode(IntEnum):
-    DRAIN = 1
-    """Stop once the lease has ended."""
-    NOW = 2
-    """Stop without waiting for the lease to end."""
-
-
 @dataclass(frozen=True)
 class Inputs:
     assignment: Assignment | None = None
@@ -45,12 +38,12 @@ class Inputs:
     """None if the controller does not keep one: it is older than v0.10, or there is none."""
     end_session: LeaseKey | None = None
     """The assignment whose client last asked to end its session."""
-    stop: StopMode | None = None
+    stop: StopMode = StopMode.NONE
 
     @property
     def stopping(self) -> bool:
         """Whether the exporter stops without waiting for its lease to end."""
-        return self.stop is StopMode.NOW
+        return self.stop >= StopMode.NOW
 
     def holds(self, key: LeaseKey | None) -> bool:
         """Whether the lease is still assigned to this exporter."""
@@ -103,7 +96,7 @@ class InputBuffer:
         self._publish(assignment=None, assignment_known=True)
 
     def request_stop(self, mode: StopMode) -> None:
-        self._publish(stop=max(mode, self.latest.stop or mode))
+        self._publish(stop=max(mode, self.latest.stop))
 
     def request_end_session(self, key: LeaseKey) -> None:
         self._publish(end_session=key)

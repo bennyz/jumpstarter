@@ -1,3 +1,5 @@
+from itertools import permutations
+
 import pytest
 from anyio import create_task_group, fail_after
 from anyio.lowlevel import checkpoint
@@ -42,12 +44,12 @@ def test_name_that_is_assigned_again_is_another_lease_without_a_uid():
     assert not inputs.latest.holds(first)
 
 
-@pytest.mark.parametrize("order", [(StopMode.DRAIN, StopMode.NOW), (StopMode.NOW, StopMode.DRAIN)])
-def test_stopping_now_is_never_weakened(order):
+@pytest.mark.parametrize("order", permutations((StopMode.DRAIN, StopMode.NOW, StopMode.FORCE), 2))
+def test_a_stop_only_gets_more_urgent(order):
     inputs = InputBuffer()
     for mode in order:
         inputs.request_stop(mode)
-    assert inputs.latest.stop is StopMode.NOW
+    assert inputs.latest.stop is max(order)
 
 
 @pytest.mark.anyio

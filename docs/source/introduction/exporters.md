@@ -125,7 +125,7 @@ On `SIGINT`, `SIGTERM` or `SIGQUIT`, `jmp run` stops without waiting for the cur
 lease to end, and [goes on with the lease](hooks.md#exporter-restarts) when it is
 started again. On `SIGHUP`, it waits for the current lease to end, and
 stops right away when no lease is active. It then exits with status 128 plus the
-signal number.
+signal number. A running hook gets [some time to finish](hooks.md#stopping-the-exporter).
 
 When its standard error is not a terminal, as under a service manager, `jmp run`
 writes its logs as one JSON object per line, and as readable text otherwise.

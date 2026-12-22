@@ -5,10 +5,11 @@ import os
 import signal
 import threading
 import types
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import anyio
 import coverage
 import pytest
 from click.testing import CliRunner
@@ -367,3 +368,39 @@ def test_drains_pending_token_after_child_exit(monkeypatch):
     assert not supervisor.is_alive()
     assert result["code"] == 75
     assert config.token == "last-rotated-token"
+
+
+@pytest.mark.parametrize(
+    ("signals", "stops", "exit_signal"),
+    [
+        pytest.param([(signal.SIGTERM, 0), (signal.SIGTERM, 0.05)], ["now"], signal.SIGTERM, id="one stop, sent twice"),
+        pytest.param([(signal.SIGTERM, 0), (signal.SIGINT, 0.5)], ["now", "now"], signal.SIGTERM, id="stopped again"),
+        pytest.param([(signal.SIGHUP, 0), (signal.SIGTERM, 0.05)], ["drain", "now"], signal.SIGTERM, id="drain, stop"),
+        pytest.param([(signal.SIGHUP, 0)], ["drain"], signal.SIGHUP, id="drain"),
+    ],
+)
+def test_signals_that_stop_the_exporter(monkeypatch, signals, stops, exit_signal):
+    monkeypatch.setattr(run_mod, "_SAME_STOP_WINDOW", 0.3)
+    monkeypatch.setattr(run_mod, "start_metrics_server", lambda _addr: ("", None))
+    received = []
+
+    class SignalledExporter:
+        exit_code = None
+
+        def stop(self, *, wait_for_lease_exit, should_unregister):
+            received.append("drain" if wait_for_lease_exit else "now")
+
+        async def serve(self):
+            for sig, delay in signals:
+                await anyio.sleep(delay)
+                os.kill(os.getpid(), sig)
+            await anyio.sleep(0.2)
+
+    @asynccontextmanager
+    async def create_exporter(**_kwargs):
+        yield SignalledExporter()
+
+    with _restore_signal_handlers(), pytest.raises(SystemExit) as exited:
+        run_mod._handle_child(types.SimpleNamespace(create_exporter=create_exporter))
+    assert received == stops
+    assert exited.value.code == 128 + exit_signal

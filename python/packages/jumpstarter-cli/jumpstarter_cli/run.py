@@ -1,4 +1,5 @@
 import logging
+import math
 import multiprocessing.connection
 import os
 import signal
@@ -21,6 +22,9 @@ logger = logging.getLogger(__name__)
 # Phase 3 replaces this with Telemetry reverse-scrape (unix/memory or in-process);
 # bind address is intentionally not a user-facing CLI option.
 _METRICS_BIND_ADDRESS = ":0"
+# systemd signals every process of the unit and the parent forwards its signal,
+# so one request to stop can arrive twice.
+_SAME_STOP_WINDOW = 1.0
 
 
 def _parse_listener_bind(value: str) -> tuple[str, int]:
@@ -91,24 +95,27 @@ def _handle_child(  # noqa: C901
     """Handle child process with graceful shutdown."""
     async def serve_with_graceful_shutdown():  # noqa: C901
         received_signal = 0
-        signal_handled = False
         exporter = None
 
         async def signal_handler():
-            nonlocal received_signal, signal_handled
+            nonlocal received_signal
+            last_stop = -math.inf
 
             with open_signal_receiver(signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT) as signals:
                 async for sig in signals:
-                    if signal_handled:
-                        continue  # Ignore duplicate signals
-                    received_signal = sig
-                    logger.info("CHILD: Received %d (%s)", received_signal, signal.Signals(received_signal).name)
+                    logger.info("CHILD: Received %d (%s)", sig, signal.Signals(sig).name)
+                    if sig != signal.SIGHUP:
+                        now = anyio.current_time()
+                        if now - last_stop < _SAME_STOP_WINDOW:
+                            continue
+                        last_stop = now
+                    if received_signal in (0, signal.SIGHUP):
+                        received_signal = sig
 
                     if exporter:
-                        # Terminate exporter. SIGHUP waits until current lease is let go. Later SIGTERM still overrides
-                        if received_signal != signal.SIGHUP:
-                            signal_handled = True
-                        exporter.stop(wait_for_lease_exit=received_signal == signal.SIGHUP, should_unregister=True)
+                        # SIGHUP waits until the current lease is let go. A later SIGTERM still
+                        # overrides it, and another one after that stops at once.
+                        exporter.stop(wait_for_lease_exit=sig == signal.SIGHUP, should_unregister=True)
 
                 # Start signal handler first, then create exporter
         async with create_task_group() as signal_tg:

@@ -15,6 +15,18 @@ from jumpstarter.common import HOOK_WARNING_PREFIX, ExporterStatus, LeaseHookPha
 from jumpstarter.config.exporter import MAX_HOOK_ATTEMPTS, HookInstanceConfigV1Alpha1
 
 
+class StopMode(IntEnum):
+    """How urgently the exporter is to stop. It only gets more urgent."""
+
+    NONE = 0
+    DRAIN = 1
+    """Once the lease has ended."""
+    NOW = 2
+    """Without waiting for the lease to end. A step that is being performed gets the stop grace."""
+    FORCE = 3
+    """At once: the stop grace is over, or the exporter was told to stop a second time."""
+
+
 @dataclass(frozen=True)
 class HookState:
     """How far one hook of a lease got."""
@@ -78,16 +90,16 @@ class Step(IntEnum):
     """Nothing is left to do."""
 
 
-def next_step(record: LeaseRecord, *, held: bool, end_session: bool, stopping: bool, resumable: bool) -> Step:
+def next_step(record: LeaseRecord, *, held: bool, end_session: bool, stop: StopMode, resumable: bool) -> Step:
     """The step a lease needs now.
 
     held: the lease is still assigned to this exporter
     end_session: its client is done with it
-    stopping: the exporter stops without waiting for the lease to end
     resumable: the controller has the record too, so the next exporter process can go on from here
     """
     before, after = record.before_lease, record.after_lease
-    if stopping and resumable:
+    stopping = stop is StopMode.NOW
+    if stop is StopMode.FORCE or (stopping and resumable):
         return Step.CLOSE
     held = held and not record.refused
     if before is None:

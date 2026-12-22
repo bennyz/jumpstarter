@@ -163,16 +163,37 @@ async def test_stop_cleans_up_the_lease_it_interrupts(lab):
 
 
 @without_records
-async def test_stop_cuts_setup_off_and_cleans_up(lab):
+async def test_stop_lets_setup_finish_and_cleans_up(lab):
     async with lab.idle(lab.exporter(lab.hooks(before=lab.gate("setup")))) as run:
         lab.controller.assign("A")
         await lab.event("setup waits")
         run.exporter.stop()
-        await lab.event("after A")
-        lab.open_gate("setup")  # does nothing: the hook's script is gone
+        await sleep(0.2)
+        assert not run.done.is_set()
+        lab.open_gate("setup")
         await run.finished()
+    assert lab.events() == ["reset", "before A", "setup waits", "setup goes on", "after A", "close"]
+
+
+@pytest.mark.parametrize("hook", ["before", "after"])
+@pytest.mark.parametrize(
+    ("stops", "stop_grace"), [(1, 0.2), (2, TIMEOUT * 2)], ids=["the grace is over", "it is stopped again"]
+)
+async def test_stopping_exporter_cuts_a_hook_off_once(lab, hook, stops, stop_grace):
+    async with lab.idle(lab.exporter(lab.hooks(**{hook: lab.gate(hook)}), stop_grace=stop_grace)) as run:
+        lab.controller.assign("A")
+        if hook == "after":
+            await lab.controller.status(ExporterStatus.LEASE_READY)
+            lab.controller.end_lease()
+        await lab.event(f"{hook} waits")
+        for _ in range(stops):
+            run.exporter.stop(should_unregister=True)
+        await run.finished()
+    lab.open_gate(hook)
     await sleep(0.2)
-    assert lab.events() == ["reset", "before A", "setup waits", "after A", "close"]
+    assert run.error is None
+    assert lab.events()[-2:] == [f"{hook} waits", "close"]
+    assert lab.controller.unregistered == 1
 
 
 async def test_stop_does_not_wait_to_retry_a_release(lab, monkeypatch):

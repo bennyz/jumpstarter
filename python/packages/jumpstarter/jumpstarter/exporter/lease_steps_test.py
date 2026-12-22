@@ -8,7 +8,15 @@ import pytest
 
 from jumpstarter.common import HOOK_WARNING_PREFIX, ExporterStatus, LeaseHookPhase
 from jumpstarter.config.exporter import HookInstanceConfigV1Alpha1
-from jumpstarter.exporter.lease_steps import HookState, LeaseRecord, Step, next_step, reported_status, start_hook
+from jumpstarter.exporter.lease_steps import (
+    HookState,
+    LeaseRecord,
+    Step,
+    StopMode,
+    next_step,
+    reported_status,
+    start_hook,
+)
 
 RUNNING = HookState(LeaseHookPhase.RUNNING)
 SKIPPED = HookState(LeaseHookPhase.SKIPPED)
@@ -16,65 +24,84 @@ SUCCEEDED = HookState(LeaseHookPhase.SUCCEEDED)
 
 
 def failed(on_failure: str) -> HookState:
-    return HookState(LeaseHookPhase.FAILED, on_failure=on_failure, message="exit code 3")
+    return HookState(LeaseHookPhase.FAILED, on_failure=on_failure)
 
 
 OUTCOMES = [SKIPPED, SUCCEEDED, failed("warn"), failed("endLease"), failed("exit"), failed("")]
-INPUTS = [
-    {"held": held, "end_session": end_session, "stopping": stopping}
-    for held, end_session, stopping in product((True, False), repeat=3)
-]
-ASSIGNED = {"held": True, "end_session": False, "stopping": False}
+
+
+def results(step: Step, record: LeaseRecord, *, resumable: bool, forced: bool) -> list[LeaseRecord]:
+    """What the record of a lease can be once a step was performed, or cut off by a forced stop."""
+    cut_off = [record] if forced else []
+    match step:
+        case Step.SET_UP | Step.CLEAN_UP:
+            hook = "before_lease" if step is Step.SET_UP else "after_lease"
+            if step is Step.CLEAN_UP and record.before_lease == RUNNING:
+                record = replace(record, before_lease=failed(""))
+            done = [replace(record, **{hook: state}) for state in OUTCOMES]
+            if resumable:
+                done += [replace(record, **{hook: state}, refused=True) for state in [RUNNING, *OUTCOMES]]
+            if forced:
+                cut_off += [record, replace(record, **{hook: RUNNING})]
+            return done + cut_off
+        case Step.RELEASE:
+            return [replace(record, release_requested=True), *cut_off]
+        case _:
+            return [record]
+
+
+@dataclass(frozen=True)
+class Told:
+    """What an exporter has been told, as far as next_step wants to know."""
+
+    held: bool = True
+    end_session: bool = False
+    stop: StopMode = StopMode.NONE
+
+    def next_step(self, record: LeaseRecord, *, resumable: bool) -> Step:
+        return next_step(
+            record, held=self.held, end_session=self.end_session, stop=self.stop, resumable=resumable
+        )
+
+    def can_follow(self, previous: "Told") -> bool:
+        """A lease does not come back, and a request to end or stop is not taken back."""
+        return (
+            self.held <= previous.held and self.end_session >= previous.end_session and self.stop >= previous.stop
+        )
+
+
+ASSIGNED = Told()
+EVERYTHING = [Told(*told) for told in product((True, False), (True, False), StopMode)]
 
 
 @dataclass(frozen=True)
 class Lifetime:
     steps: tuple[Step, ...]
     record: LeaseRecord
-    inputs: dict
+    told: Told
     resumable: bool
 
     @property
-    def is_left_to_the_next_process(self) -> bool:
-        return self.resumable and self.inputs["stopping"]
-
-
-def results(step: Step, record: LeaseRecord, inputs: dict, resumable: bool) -> list[LeaseRecord]:
-    """What the record can be once a step was performed."""
-    match step:
-        case Step.SET_UP | Step.CLEAN_UP:
-            hook = "before_lease" if step is Step.SET_UP else "after_lease"
-            done = [replace(record, **{hook: state}) for state in OUTCOMES]
-            if resumable:
-                done += [replace(record, **{hook: state}, refused=True) for state in [RUNNING, *OUTCOMES]]
-            elif step is Step.SET_UP:
-                done += [replace(record, before_lease=RUNNING)] if inputs["stopping"] else []
-            return done
-        case Step.RELEASE:
-            return [replace(record, release_requested=True)]
-        case _:
-            return [record]
+    def is_broken_off(self) -> bool:
+        """Left to the next process, or to nobody if the stop is forced."""
+        return self.told.stop is StopMode.FORCE or (self.resumable and self.told.stop is StopMode.NOW)
 
 
 def lifetimes(
-    resumable: bool, record: LeaseRecord, steps: tuple[Step, ...] = (), previous: dict = ASSIGNED
+    resumable: bool, record: LeaseRecord, steps: tuple[Step, ...] = (), previous: Told = ASSIGNED
 ) -> Iterator[Lifetime]:
-    """Everything a lease can go through from a record on, however its inputs change on the way."""
-    for inputs in INPUTS:
-        # A lease does not come back, and a request to end or stop is not taken back.
-        if (inputs["held"] and not previous["held"]) or any(
-            previous[request] and not inputs[request] for request in ("end_session", "stopping")
-        ):
-            continue
-        step = next_step(record, **inputs, resumable=resumable)
+    """Everything a lease can go through from a record on, whatever the exporter is told on the way."""
+    for told in filter(lambda told: told.can_follow(previous), EVERYTHING):
+        step = told.next_step(record, resumable=resumable)
         if step is Step.CLOSE:
-            yield Lifetime((*steps, step), record, inputs, resumable)
+            yield Lifetime((*steps, step), record, told, resumable)
         elif steps and step is steps[-1]:
-            continue  # waits for its inputs to change
+            continue  # waits to be told something else
         else:
-            # The exporter can be told to stop while it performs the step.
-            for during in (inputs, {**inputs, "stopping": True}):
-                for result in results(step, record, during, resumable):
+            # A forced stop is all that makes a difference while the step is performed.
+            for during in (told, replace(told, stop=StopMode.FORCE)):
+                forced = during.stop is StopMode.FORCE
+                for result in results(step, record, resumable=resumable, forced=forced):
                     yield from lifetimes(resumable, result, (*steps, step), during)
 
 
@@ -92,9 +119,9 @@ def test_steps_only_go_forward():
         assert list(lifetime.steps) == sorted(set(lifetime.steps))
 
 
-def test_every_lease_that_was_set_up_is_cleaned_up_or_left_to_the_next_process():
+def test_every_lease_that_was_set_up_is_cleaned_up_unless_a_stop_breaks_it_off():
     for lifetime in NEW + RESUMED:
-        if lifetime.record.before_lease is not None and not lifetime.is_left_to_the_next_process:
+        if lifetime.record.before_lease is not None and not lifetime.is_broken_off:
             assert lifetime.record.after_lease is not None
 
 
@@ -107,7 +134,7 @@ def test_hooks_that_finished_do_not_run_again():
 
 def test_a_lease_closes_only_when_it_is_gone_or_the_exporter_stops():
     for lifetime in NEW + RESUMED:
-        assert not lifetime.inputs["held"] or lifetime.inputs["stopping"] or lifetime.record.refused
+        assert not lifetime.told.held or lifetime.told.stop >= StopMode.NOW or lifetime.record.refused
 
 
 def test_a_lease_is_released_only_for_a_hook_that_failed_with_end_lease():
@@ -132,14 +159,14 @@ def test_clients_are_not_served_once_the_controller_refused_the_setup():
 @pytest.mark.parametrize("before", [SKIPPED, SUCCEEDED, failed("warn"), failed("")])
 def test_a_lease_that_was_set_up_is_served_until_its_session_ends(before):
     record = LeaseRecord(before)
-    assert next_step(record, held=True, end_session=False, stopping=False, resumable=True) is Step.SERVE
-    assert next_step(record, held=True, end_session=True, stopping=False, resumable=True) is Step.CLEAN_UP
+    assert ASSIGNED.next_step(record, resumable=True) is Step.SERVE
+    assert Told(end_session=True).next_step(record, resumable=True) is Step.CLEAN_UP
 
 
 @pytest.mark.parametrize("held", [True, False])
 def test_a_cut_off_hook_is_taken_up_again(held):
     def step(before, after=None):
-        return next_step(LeaseRecord(before, after), held=held, end_session=False, stopping=False, resumable=True)
+        return Told(held=held).next_step(LeaseRecord(before, after), resumable=True)
 
     assert step(RUNNING) is (Step.SET_UP if held else Step.CLEAN_UP)
     assert step(SUCCEEDED, RUNNING) is Step.CLEAN_UP
@@ -201,4 +228,6 @@ def test_how_a_hook_starts(cut_off, config, expected):
     ],
 )
 def test_reported_status_says_how_the_hooks_went(before, after, status, message):
+    before = replace(before, message="exit code 3")
+    after = after and replace(after, message="exit code 3")
     assert reported_status(LeaseRecord(before, after)) == (status, message)

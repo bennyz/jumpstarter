@@ -3,10 +3,11 @@
 import logging
 import os
 import select
+import signal
 import stat
+import subprocess
 import tempfile
 import time
-from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -15,6 +16,7 @@ import anyio.lowlevel
 from anyio import to_thread
 
 from jumpstarter.common import LogSource
+from jumpstarter.common.process import signal_group
 from jumpstarter.config.env import JMP_MOTD_FILE
 from jumpstarter.config.exporter import HookConfigV1Alpha1, HookInstanceConfigV1Alpha1
 from jumpstarter.exporter.session import Session
@@ -37,6 +39,25 @@ MAX_MOTD_BYTES = 64 * 1024
 # Module-level reference to time.monotonic so tests can patch it without
 # affecting the asyncio event loop (which also uses time.monotonic).
 _monotonic = time.monotonic
+
+
+async def _stop_process_group(process: subprocess.Popen) -> None:
+    """End a hook that was cut off, with everything it started; also completes while cancelled."""
+
+    def is_running() -> bool:
+        return process.poll() is None or signal_group(process.pid, 0)
+
+    with anyio.move_on_after(5, shield=True):
+        try:
+            signal_group(process.pid, signal.SIGTERM)
+            with anyio.move_on_after(1):
+                while is_running():
+                    await anyio.sleep(0.05)
+            signal_group(process.pid, signal.SIGKILL)
+            while is_running():
+                await anyio.sleep(0.05)
+        except PermissionError:
+            logger.warning("Could not stop every process of the hook: what is left runs as another user")
 
 
 def _flush_lines(buffer: bytes, output_lines: list[str]) -> bytes:
@@ -282,7 +303,6 @@ class HookExecutor:
             Warning message string if hook failed with on_failure='warn', None otherwise
         """
         import pty
-        import subprocess
 
         command = hook_config.script
         timeout = hook_config.timeout
@@ -485,35 +505,11 @@ class HookExecutor:
                                 logger.info("%s", line_decoded)
 
                 async def wait_for_process() -> int:
-                    """Wait for the subprocess to complete.
-
-                    Ensures the subprocess is properly reaped even if cancelled,
-                    preventing zombie processes.
-                    """
+                    """Wait for the subprocess to complete. One that is cut off is stopped further below."""
                     logger.debug("wait_for_process: waiting for PID %d", process.pid)
-                    try:
-                        result = await to_thread.run_sync(process.wait, abandon_on_cancel=True)
-                        logger.debug("wait_for_process: PID %d exited with code %d", process.pid, result)
-                        return result
-                    finally:
-                        # Ensure subprocess is reaped on cancellation to prevent zombies
-                        if process.poll() is None:
-                            logger.debug("wait_for_process: cleaning up still-running PID %d", process.pid)
-                            try:
-                                process.terminate()
-                                # Give it a moment to terminate gracefully
-                                for _ in range(10):
-                                    if process.poll() is not None:
-                                        break
-                                    await anyio.sleep(0.1)
-                                # Force kill if still running
-                                if process.poll() is None:
-                                    logger.debug("wait_for_process: force killing PID %d", process.pid)
-                                    process.kill()
-                                # Final reap with non-abandoning wait
-                                await to_thread.run_sync(process.wait, abandon_on_cancel=False)
-                            except Exception as e:  # noqa: BLE001
-                                logger.debug("wait_for_process: error during cleanup: %s", e)
+                    result = await to_thread.run_sync(process.wait, abandon_on_cancel=True)
+                    logger.debug("wait_for_process: PID %d exited with code %d", process.pid, result)
+                    return result
 
                 # Use move_on_after for timeout
                 returncode: int | None = None
@@ -547,18 +543,6 @@ class HookExecutor:
                     timed_out = True
                     error_msg = f"Hook timed out after {timeout} seconds"
                     logger.exception(error_msg)
-                    # Terminate the process
-                    if process and process.poll() is None:
-                        process.terminate()
-                        # Give it a moment to terminate gracefully
-                        with suppress(Exception):
-                            with anyio.move_on_after(5):
-                                await to_thread.run_sync(process.wait, abandon_on_cancel=True)
-                        # Force kill if still running
-                        if process.poll() is None:
-                            process.kill()
-                            with suppress(Exception):
-                                await to_thread.run_sync(process.wait, abandon_on_cancel=True)
 
                 elif returncode == 0:
                     logger.debug("Hook executed successfully")
@@ -571,6 +555,8 @@ class HookExecutor:
                 cause = e
                 logger.error(error_msg)
             finally:
+                if process is not None and process.poll() is None:
+                    await _stop_process_group(process)
                 # Clean up file descriptors - only close those still open to avoid
                 # closing an unrelated fd that reused the same number.
                 if pty_state.parent_fd_open:

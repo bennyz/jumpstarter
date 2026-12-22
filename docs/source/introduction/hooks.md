@@ -253,10 +253,10 @@ reserve `exit` for critical failures.
 
 ### Timeout Behavior
 
-When a hook exceeds its `timeout`, the process is terminated with `SIGTERM`
-followed by `SIGKILL` if the process does not exit within a few seconds. The
-resulting failure is then handled according to the `onFailure` setting, exactly
-as if the script had exited with a non-zero exit code.
+When a hook exceeds its `timeout`, the script and everything it started are
+terminated with `SIGTERM`, followed by `SIGKILL` if they do not exit within a
+second. The resulting failure is then handled according to the `onFailure` setting,
+exactly as if the script had exited with a non-zero exit code.
 
 ## Exporter Restarts
 

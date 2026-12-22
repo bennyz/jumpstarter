@@ -144,7 +144,7 @@ class StreamingProcess:
         if self._process.returncode is not None:
             return
         if self._new_process_group:
-            _signal_group(self._process.pid, sig)
+            signal_group(self._process.pid, sig)
         else:
             with suppress(ProcessLookupError):
                 self._process.send_signal(sig)
@@ -165,7 +165,7 @@ class StreamingProcess:
                 with move_on_after(self._stop_grace):
                     await self._process.wait()
             if group_was_running:
-                _signal_group(self._process.pid, signal.SIGKILL)
+                signal_group(self._process.pid, signal.SIGKILL)
             else:
                 self.send_signal(signal.SIGKILL)
             returncode = await self._process.wait()
@@ -224,23 +224,27 @@ class StreamingProcess:
         return None
 
 
-def _signal_group(pgid: int, sig: signal.Signals) -> None:
-    """Signal every process in a group; a no-op once no member is left to signal."""
-    with suppress(ProcessLookupError):
-        try:
-            os.killpg(pgid, sig)
-        except PermissionError:  # pragma: no cover - needs macOS or a member this process may not signal
-            if sys.platform != "darwin":
-                raise
-            # XNU leaves out members that have exited but are not reaped yet (killpg1 in
-            # bsd/kern/kern_sig.c) and reports a group holding only those as EPERM, as a
-            # group finishing its exit briefly is. Linux signals such members, so there
-            # EPERM always means a member this process may not signal. kill() of a single
-            # such member succeeds, so signalling the members one at a time raises EPERM
-            # again only for a running member this process may not signal.
-            for pid in _darwin_group_members(pgid):
-                with suppress(ProcessLookupError):
-                    os.kill(pid, sig)
+def signal_group(pgid: int, sig: int) -> bool:
+    """Signal every process in a group; False once no member is left to signal."""
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # pragma: no cover - needs macOS or a member this process may not signal
+        if sys.platform != "darwin":
+            raise
+        # XNU leaves out members that have exited but are not reaped yet (killpg1 in
+        # bsd/kern/kern_sig.c) and reports a group holding only those as EPERM, as a
+        # group finishing its exit briefly is. Linux signals such members, so there
+        # EPERM always means a member this process may not signal. kill() of a single
+        # such member succeeds, so signalling the members one at a time raises EPERM
+        # again only for a running member this process may not signal.
+        members = _darwin_group_members(pgid)
+        for pid in members:
+            with suppress(ProcessLookupError):
+                os.kill(pid, sig)
+        return bool(members)
+    return True
 
 
 def _darwin_group_members(pgid: int) -> list[int]:  # pragma: no cover - macOS only

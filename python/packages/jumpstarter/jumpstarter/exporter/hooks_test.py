@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
 import pytest
+from anyio import create_task_group, fail_after, sleep
 
 from jumpstarter.config.exporter import HookConfigV1Alpha1, HookInstanceConfigV1Alpha1
 from jumpstarter.exporter.hooks import (
@@ -1180,3 +1181,26 @@ class TestHookExecutorPRRegressions:
 
             # User output should be at INFO level
             assert any("user output" in call for call in info_calls)
+
+
+@pytest.mark.parametrize("ends_on_sigterm", [True, False])
+@pytest.mark.parametrize("ends_by", ["cancellation", "timeout"])
+async def test_hook_that_is_cut_off_leaves_no_process_behind(lease_scope, tmp_path, ends_by, ends_on_sigterm) -> None:
+    """SIGHUP is ignored because a shell that has the hook's terminal passes it on to its children when it dies."""
+    pid_file, told = tmp_path / "pid", tmp_path / "told"
+    on_sigterm = f"touch {told}; exit" if ends_on_sigterm else ""
+    note_pid = f"echo \\$\\$ > {pid_file}.new; mv {pid_file}.new {pid_file}"
+    script = f"sh -c \"trap '' HUP; trap '{on_sigterm}' TERM; {note_pid}; while :; do sleep 0.1; done\" &\nwait"
+    timeout = 1 if ends_by == "timeout" else 60
+    hook = HookInstanceConfigV1Alpha1(script=script, timeout=timeout)
+    executor = HookExecutor(config=HookConfigV1Alpha1(before_lease=hook))
+    with fail_after(10):
+        async with create_task_group() as tg:
+            tg.start_soon(executor.execute_before_lease_hook, lease_scope)
+            while not pid_file.exists():
+                await sleep(0.02)
+            if ends_by == "cancellation":
+                tg.cancel_scope.cancel()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+    assert told.exists() == ends_on_sigterm

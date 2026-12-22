@@ -109,7 +109,7 @@ async def test_retries_certificate_discovery_connection_errors():
         ValueError("bad configuration"),
     ],
 )
-async def test_fail_fast_errors_propagate_without_retry(error):
+async def test_fail_fast_errors_are_not_retried(error):
     calls = 0
 
     async def stream_factory(controller):
@@ -120,18 +120,20 @@ async def test_fail_fast_errors_propagate_without_retry(error):
 
     exporter = _make_exporter()
     tx, _ = create_memory_object_stream(1)
-    with pytest.raises(type(error)) as caught:
-        await exporter._retry_stream("Listen", stream_factory, tx, backoff=0)
-    assert caught.value is error
-    assert calls == 1
     if isinstance(error, AioRpcError):
+        await exporter._retry_stream("Listen", stream_factory, tx, backoff=0)
         expected_exit_code = (
             75 if error.code() in (grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.PERMISSION_DENIED) else 1
         )
         assert exporter.exit_code == expected_exit_code
+        assert exporter.inputs.latest.stopping
         assert exporter._controller_stream_failed
     else:
+        with pytest.raises(type(error)) as caught:
+            await exporter._retry_stream("Listen", stream_factory, tx, backoff=0)
+        assert caught.value is error
         assert exporter.exit_code is None
+    assert calls == 1
 
 
 @pytest.mark.anyio
@@ -149,7 +151,7 @@ async def test_status_stream_budget_expires_after_error_or_eof(ends_cleanly):
 
     exporter = _make_exporter()
     tx, _ = create_memory_object_stream(1)
-    with fail_after(2), pytest.raises(TimeoutError, match="Status stream unavailable"):
+    with fail_after(2):
         await exporter._retry_stream("Status", stream_factory, tx, backoff=0.01, outage_budget=0.06)
     assert attempts >= 2
     assert exporter.exit_code == 75
@@ -199,7 +201,7 @@ async def test_status_stream_budget_cancels_stalled_reconnect():
 
     exporter = _make_exporter()
     tx, _ = create_memory_object_stream(1)
-    with fail_after(2), pytest.raises(TimeoutError, match="Status stream unavailable"):
+    with fail_after(2):
         await exporter._retry_stream("Status", stream_factory, tx, backoff=0.005, outage_budget=0.06)
     assert attempts == 2
     assert exporter.exit_code == 75

@@ -278,29 +278,106 @@ async def test_cancelled_exporter_still_cleans_up(lab):
 @pytest.mark.parametrize(
     ("code", "exit_code"), [(grpc.StatusCode.UNAUTHENTICATED, 75), (grpc.StatusCode.INVALID_ARGUMENT, 1)]
 )
-async def test_terminal_status_error_cleans_up_and_sets_the_exit_code(lab, code, exit_code):
+async def test_rejected_exporter_cleans_up_and_sets_the_exit_code(lab, code, exit_code):
     async with lab.idle(lab.exporter(lab.hooks())) as run:
         lab.controller.assign("A")
         await lab.controller.status(ExporterStatus.LEASE_READY)
         lab.controller.fail("Status", code)
         await run.finished()
-    assert run.error is not None
+    assert run.error is None
     assert run.exporter.exit_code == exit_code
     assert lab.events() == ["reset", "before A", "after A", "close"]
 
 
-async def test_lease_outlives_a_short_controller_outage(lab):
+@without_records
+async def test_exit_code_of_a_failed_hook_outlasts_the_loss_of_the_controller(lab):
+    async with lab.idle(lab.exporter(lab.hooks(before=FAIL, on_failure="exit"))) as run:
+        lab.controller.assign("A")
+        await lab.controller.status(ExporterStatus.OFFLINE)
+        lab.controller.fail("Status", grpc.StatusCode.UNAUTHENTICATED)
+        await run.finished()
+    assert run.exporter.exit_code == 1
+
+
+async def test_running_hook_gets_the_stop_grace_when_the_controller_is_lost(lab):
+    async with lab.idle(lab.exporter(lab.hooks(before=lab.gate("setup")))) as run:
+        lab.controller.assign("A")
+        await lab.event("setup waits")
+        lab.controller.fail("Status", grpc.StatusCode.UNAUTHENTICATED)
+        await sleep(0.5)
+        assert not run.done.is_set()
+        lab.open_gate("setup")
+        await run.finished()
+    assert "setup goes on" in lab.events()
+
+
+async def test_lease_outlives_a_controller_outage(lab):
+    async with lab.idle(lab.exporter(lab.hooks(), status_stream_retry_timeout=0.2)) as run:
+        lab.controller.assign("A")
+        await lab.controller.status(ExporterStatus.LEASE_READY)
+        lab.controller.dial("client")
+        await lab.controller.until(lambda: lab.controller.bridged)
+        lab.controller.fail("Status", grpc.StatusCode.UNAVAILABLE)
+        calls = lab.controller.calls["Status"]
+        await lab.controller.until(lambda: lab.controller.calls["Status"] > calls + 1)
+        await sleep(0.5)
+        assert lab.events() == ["reset", "before A"]
+        assert lab.controller.disconnected == []
+        lab.controller.recover("Status")
+        lab.controller.end_lease()
+        await lab.event("close")
+        assert not run.done.is_set()
+    assert lab.events() == ["reset", "before A", "after A", "close"]
+
+
+async def test_idle_exporter_gives_up_on_a_controller_that_stays_away(lab):
+    async with lab.idle(lab.exporter(lab.hooks(), status_stream_retry_timeout=0.2)) as run:
+        lab.controller.fail("Status", grpc.StatusCode.UNAVAILABLE)
+        await run.finished()
+    assert run.error is None
+    assert run.exporter.exit_code == 75
+    assert lab.controller.unregistered == 0
+
+
+async def test_status_is_reported_again_after_an_outage(lab):
     async with lab.idle(lab.exporter(lab.hooks())):
         lab.controller.assign("A")
         await lab.controller.status(ExporterStatus.LEASE_READY)
         lab.controller.fail("Status", grpc.StatusCode.UNAVAILABLE)
         calls = lab.controller.calls["Status"]
-        await lab.controller.until(lambda: lab.controller.calls["Status"] > calls + 1)
-        assert lab.events() == ["reset", "before A"]
+        await lab.controller.until(lambda: lab.controller.calls["Status"] > calls)
+        lab.controller.statuses.clear()
         lab.controller.recover("Status")
-        lab.controller.end_lease()
-        await lab.event("close")
-    assert lab.events() == ["reset", "before A", "after A", "close"]
+        await lab.controller.status(ExporterStatus.LEASE_READY)
+
+
+async def test_exporter_waits_for_the_controller_to_register(lab, monkeypatch):
+    monkeypatch.setattr("jumpstarter.exporter.exporter._RPC_BACKOFF_BASE", 0.02)
+    lab.controller.fail("Register", grpc.StatusCode.UNAVAILABLE)
+    async with lab.running(lab.exporter(lab.hooks())) as run:
+        await lab.controller.until(lambda: lab.controller.calls["Register"] > 2)
+        assert not run.done.is_set()
+        lab.controller.recover("Register")
+        await lab.controller.status(ExporterStatus.AVAILABLE)
+
+
+async def test_exporter_gives_up_on_a_controller_it_cannot_register_with(lab):
+    lab.controller.fail("Register", grpc.StatusCode.UNAVAILABLE)
+    async with lab.running(lab.exporter(lab.hooks(), status_stream_retry_timeout=0.2)) as run:
+        await run.finished()
+    assert run.error is None
+    assert run.exporter.exit_code == 75
+
+
+async def test_stop_ends_the_wait_to_register(lab, monkeypatch):
+    monkeypatch.setattr("jumpstarter.exporter.exporter._RPC_BACKOFF_BASE", TIMEOUT * 2)
+    lab.controller.fail("Register", grpc.StatusCode.UNAVAILABLE)
+    async with lab.running(lab.exporter(lab.hooks())) as run:
+        await lab.controller.until(lambda: lab.controller.calls["Register"])
+        run.exporter.stop(should_unregister=True)
+        await run.finished()
+    assert run.error is None
+    assert lab.controller.unregistered == 0
 
 
 async def test_exit_on_lease_end_stops_the_runtime_after_cleanup(lab, monkeypatch):

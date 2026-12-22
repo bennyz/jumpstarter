@@ -284,8 +284,8 @@ To let the current lease end first, send `SIGHUP` instead.
 ## Exporter Restarts
 
 Hooks belong to the {term}`lease`, not to the exporter process. When the exporter
-stops during a lease (on `SIGTERM`, `SIGINT` or `SIGQUIT`, after losing the
-controller, or in a crash), the lease stays, and the exporter goes on with it when
+stops during a lease (on `SIGTERM`, `SIGINT` or `SIGQUIT`, when the controller
+rejects it, or in a crash), the lease stays, and the exporter goes on with it when
 it starts again. Client connections drop, and `afterLease` does not run yet.
 
 What the restarted exporter does depends on how far the hooks got:

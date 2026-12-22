@@ -216,9 +216,9 @@ class ExporterConfigV1Alpha1(BaseModel):
         gt=0,
         alias="statusStreamRetryTimeout",
         description=(
-            "Seconds to retry after the controller Status stream fails or ends without a new item "
-            "(default: 1800). On expiry, the exporter exits with status 75 so a service "
-            "manager can restart it."
+            "Seconds to retry after the controller Status stream fails or ends without a new item, "
+            "and to register at startup (default: 1800). Does not expire while a lease is served. "
+            "On expiry, the exporter exits with status 75 so a service manager can restart it."
         ),
     )
     stop_grace: float = Field(

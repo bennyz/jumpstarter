@@ -2,8 +2,8 @@ import inspect
 import logging
 import math
 import os
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Self
@@ -65,7 +65,7 @@ logger = logging.getLogger(__name__)
 # gRPC retry configuration
 # Worst case ~18 min (21 attempts × 30s timeout + backoff sum ~8 min).
 # The exporter has nothing useful to do while the controller is unreachable —
-# even a restart just fails at _register_with_controller (no retry).
+# a restarted one would only wait in _register_with_controller.
 _TRANSIENT_GRPC_CODES = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
 _RPC_MAX_RETRIES = 20
 _RPC_BACKOFF_BASE = 1.0
@@ -73,7 +73,7 @@ _RPC_BACKOFF_CAP = 30.0
 _RPC_TIMEOUT = 30
 _TOKEN_REFRESH_CHECK_INTERVAL = 3600.0
 _TOKEN_ROTATION_RETRY_INTERVAL = 3600.0
-_FAIL_FAST_STREAM_CODES = frozenset({
+_FAIL_FAST_CODES = frozenset({
     grpc.StatusCode.UNAUTHENTICATED,
     grpc.StatusCode.PERMISSION_DENIED,
     grpc.StatusCode.NOT_FOUND,
@@ -91,12 +91,6 @@ _RECORD_REFUSED_CODES = frozenset({grpc.StatusCode.FAILED_PRECONDITION, grpc.Sta
 def _rpc_backoff(attempt: int) -> float:
     # The exponent is clamped so unbounded retry loops cannot overflow.
     return min(_RPC_BACKOFF_BASE * 2 ** min(attempt, 10), _RPC_BACKOFF_CAP)
-
-
-def _is_retryable_stream_error(error: Exception) -> bool:
-    if isinstance(error, grpc.aio.AioRpcError):
-        return error.code() not in _FAIL_FAST_STREAM_CODES
-    return isinstance(error, (CertificateDiscoveryError, OSError))
 
 
 _SEVERITY_MAP = {
@@ -262,7 +256,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
     """When True, the exporter exits after serving one lease."""
 
     status_stream_retry_timeout: float = DEFAULT_STATUS_STREAM_RETRY_TIMEOUT
-    """Maximum seconds without a Status item after an error or stream EOF."""
+    """Maximum seconds without the controller: to register, or for a Status item while no lease is served."""
 
     stop_grace: float = DEFAULT_STOP_GRACE
     """Seconds that what is running may go on once the exporter is to stop without waiting for its lease."""
@@ -301,6 +295,9 @@ class Exporter(AsyncContextManagerMixin, Metadata):
     inputs: InputBuffer = field(init=False, default_factory=InputBuffer)
     """The lease, EndSession and stop requests the lifecycle acts on."""
 
+    _lease_context: LeaseContext | None = field(init=False, default=None)
+    """The lease whose session is open."""
+
     _tg: TaskGroup | None = field(init=False, default=None)
     """Reference to the anyio TaskGroup managing concurrent tasks.
 
@@ -321,7 +318,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
 
     Hook failures with on_failure='exit' use 1 to request shutdown. A Status
     outage or an authentication/authorization error uses 75 to request a
-    service-manager restart.
+    service-manager restart, unless a hook failure came first.
     """
 
     _controller_stream_failed: bool = field(init=False, default=False)
@@ -449,16 +446,19 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         stream_factory: Callable[[jumpstarter_pb2_grpc.ControllerServiceStub], AsyncGenerator],
         send_tx,
         backoff: float = 0.5,
-        outage_budget: float | None = None,
+        outage_budget: float = math.inf,
+        on_reconnect: Callable[[], None] = lambda: None,
     ):
-        """Reconnect a controller stream until data resumes or its outage budget expires."""
+        """Reconnect a controller stream until data resumes.
+
+        Gives up on a controller that rejects the exporter, or that is away for longer than
+        the outage budget while no lease is served. The clients of a lease are connected
+        through the router, so the lease goes on for as long as an outage takes.
+        """
         delay = backoff
-        outage_started = None
+        outage_started: float | None = None
         while True:
-            deadline = math.inf
-            if outage_started is not None and outage_budget is not None:
-                deadline = outage_started + outage_budget
-            scope = CancelScope(deadline=deadline)
+            scope = CancelScope(deadline=self._outage_deadline(outage_started, outage_budget))
             try:
                 with scope:
                     async with self._controller_stub() as controller:
@@ -471,19 +471,17 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                                 )
                                 outage_started = None
                                 scope.deadline = math.inf
+                                on_reconnect()
                             delay = backoff
                             await send_tx.send(item)
-            except Exception as e:
-                if not _is_retryable_stream_error(e):
-                    if isinstance(e, grpc.aio.AioRpcError):
-                        self._controller_stream_failed = True
-                        # A new process reloads rotated credentials; PermissionDenied
-                        # can also mean the controller temporarily lost API access.
-                        self._exit_code = (
-                            _TEMPORARY_STREAM_FAILURE_EXIT_CODE
-                            if e.code() in _RESTARTABLE_STREAM_CODES else 1
-                        )
-                    raise
+            except (grpc.aio.AioRpcError, CertificateDiscoveryError, OSError) as e:
+                if isinstance(e, grpc.aio.AioRpcError) and e.code() in _FAIL_FAST_CODES:
+                    # A new process reloads rotated credentials; PermissionDenied
+                    # can also mean the controller temporarily lost API access.
+                    exit_code = _TEMPORARY_STREAM_FAILURE_EXIT_CODE if e.code() in _RESTARTABLE_STREAM_CODES else 1
+                    message = f"{stream_name} stream failed: {e.code().name}: {e.details()}"
+                    self._give_up_on_controller(message, exit_code)
+                    return
                 reason = str(e)
             else:
                 reason = "stream ended" if not scope.cancelled_caught else "outage deadline reached"
@@ -495,23 +493,27 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             else:
                 logger.debug("%s stream still unavailable: %s", stream_name, reason)
 
-            wait = min(delay, self._remaining_stream_budget(stream_name, now - outage_started, outage_budget))
+            deadline = self._outage_deadline(outage_started, outage_budget)
+            if now >= deadline:
+                message = f"{stream_name} stream unavailable for {now - outage_started:.1f}s"
+                self._give_up_on_controller(message, _TEMPORARY_STREAM_FAILURE_EXIT_CODE)
+                return
             # Keep the lease session alive until Status confirms release. EOF
             # needs the same backoff as an error to avoid a busy reconnect loop.
-            await sleep(wait)
+            await sleep(min(delay, deadline - now))
             delay = min(delay * 2, 5.0)
 
-    def _remaining_stream_budget(self, stream_name: str, elapsed: float, budget: float | None) -> float:
-        if budget is None:
+    def _outage_deadline(self, outage_started: float | None, budget: float) -> float:
+        if outage_started is None or self._lease_context is not None:
             return math.inf
-        remaining = budget - elapsed
-        if remaining <= 0:
-            self._controller_stream_failed = True
-            self._exit_code = _TEMPORARY_STREAM_FAILURE_EXIT_CODE
-            message = f"{stream_name} stream unavailable for {elapsed:.1f}s (budget {budget:.1f}s)"
-            logger.error(message)
-            raise TimeoutError(message)
-        return remaining
+        return outage_started + budget
+
+    def _give_up_on_controller(self, reason: str, exit_code: int) -> None:
+        logger.error("%s; stopping", reason)
+        self._controller_stream_failed = True
+        if self._exit_code is None:
+            self._exit_code = exit_code
+        self.inputs.request_stop(StopMode.NOW)
 
     def _listen_stream_factory(
         self, lease_name: str
@@ -538,7 +540,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         return factory
 
     async def _register_with_controller(self, local_channel: grpc.aio.Channel):
-        """Register the exporter with the controller.
+        """Register the exporter with the controller, unless it is told to stop before that is possible.
 
         Args:
             local_channel: The local Unix socket channel to get device reports from
@@ -549,19 +551,38 @@ class Exporter(AsyncContextManagerMixin, Metadata):
 
         # Register with the REMOTE controller (not the local session)
         logger.info("Registering exporter with controller")
-        async with self._controller_stub() as controller:
-            await controller.Register(
-                jumpstarter_pb2.RegisterRequest(
-                    labels=self.labels,
-                    reports=response.reports,
-                    records_lease_hooks=self.records_lease_hooks,
-                )
-            )
-        # Mark exporter as registered internally
-        self._registered = True
+        request = jumpstarter_pb2.RegisterRequest(
+            labels=self.labels,
+            reports=response.reports,
+            records_lease_hooks=self.records_lease_hooks,
+        )
+        async with self.inputs.cancel_when(lambda inputs: inputs.stop is not StopMode.NONE):
+            with move_on_after(self.status_stream_retry_timeout):
+                await self._register(request)
+                self._registered = True
+            if not self._registered:
+                message = f"Could not register for {self.status_stream_retry_timeout:g}s"
+                self._give_up_on_controller(message, _TEMPORARY_STREAM_FAILURE_EXIT_CODE)
+        if not self._registered:
+            return
 
         # Discover optional telemetry service endpoint.
         await self._setup_telemetry()
+
+    async def _register(self, request: jumpstarter_pb2.RegisterRequest) -> None:
+        """Register, trying again for as long as the controller cannot be reached."""
+        attempt = 0
+        while True:
+            try:
+                async with self._controller_stub() as controller:
+                    await controller.Register(request)
+                return
+            except (grpc.aio.AioRpcError, CertificateDiscoveryError, OSError) as error:
+                if isinstance(error, grpc.aio.AioRpcError) and error.code() in _FAIL_FAST_CODES:
+                    raise
+                logger.warning("Could not register, attempt %d: %s", attempt + 1, error)
+            await sleep(_rpc_backoff(attempt))
+            attempt += 1
 
     async def _setup_telemetry(self) -> None:
         """Discover and connect to the optional telemetry service.
@@ -810,6 +831,10 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                     request.message,
                 )
 
+    def _resend_status(self) -> None:
+        """A report can be lost in an outage, and the controller takes an exporter that was away for offline."""
+        self._status_rpc_event.set()
+
     async def report_status(self, status: ExporterStatus, message: str = "", session: Session | None = None):
         """Report the exporter status to the controller, and to the clients of the lease's session."""
         self._exporter_status = status
@@ -1024,23 +1049,32 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         """Open a session for the lease and let clients connect to it through the router."""
         assert self._tg is not None
         async with self.session_for_lease(reset_device=reset_device) as (session, socket_path, hook_socket_path):
-            self._attach(lease, session, socket_path, hook_socket_path)
-            closed = Event()
-            clients = await self._tg.start(self._accept_clients, lease, closed)
+            with self._attached(lease, session, socket_path, hook_socket_path):
+                closed = Event()
+                clients = await self._tg.start(self._accept_clients, lease, closed)
 
-            async def disconnect_clients() -> None:
-                clients.cancel()
-                await closed.wait()
+                async def disconnect_clients() -> None:
+                    clients.cancel()
+                    await closed.wait()
 
-            try:
-                yield disconnect_clients
-            finally:
-                await disconnect_clients()
+                try:
+                    yield disconnect_clients
+                finally:
+                    await disconnect_clients()
 
-    def _attach(self, lease: LeaseContext, session: Session, socket_path: str, hook_socket_path: str) -> None:
+    @contextmanager
+    def _attached(
+        self, lease: LeaseContext, session: Session, socket_path: str, hook_socket_path: str
+    ) -> Generator[None]:
+        """Serve the lease through the session."""
         lease.session, lease.socket_path, lease.hook_socket_path = session, socket_path, hook_socket_path
         session.lease_context = lease
         session.on_end_session = partial(self.inputs.request_end_session, lease.key)
+        self._lease_context = lease
+        try:
+            yield
+        finally:
+            self._lease_context = None
 
     async def _accept_clients(
         self, lease: LeaseContext, closed: Event, *, task_status: TaskStatus[CancelScope] = TASK_STATUS_IGNORED
@@ -1156,6 +1190,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             self._status_stream_factory(),
             self.inputs,
             outage_budget=self.status_stream_retry_timeout,
+            on_reconnect=self._resend_status,
         ))
         tg.start_soon(self._token_refresh_loop)
 
@@ -1212,8 +1247,8 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                 motd=self.motd,
                 reset_device=reset_device,
             ) as session,
+            self._attached(lease, session, str(hook_path), str(hook_path)),
         ):
-            self._attach(lease, session, str(hook_path), str(hook_path))
             async with session.serve_tcp_and_unix_async(
                 host, port, str(hook_path),
                 tls_credentials=tls_credentials,

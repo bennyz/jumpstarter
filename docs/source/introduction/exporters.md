@@ -127,6 +127,10 @@ started again. On `SIGHUP`, it waits for the current lease to end, and
 stops right away when no lease is active. It then exits with status 128 plus the
 signal number. A running hook gets [some time to finish](hooks.md#stopping-the-exporter).
 
+While the controller cannot be reached, a lease goes on for the clients that are
+already connected, as their connections go through the router. New connections, such
+as the one that each `j` command opens, have to wait until it is back.
+
 When its standard error is not a terminal, as under a service manager, `jmp run`
 writes its logs as one JSON object per line, and as readable text otherwise.
 `jmp --log-format json run` or `jmp --log-format text run` selects the format

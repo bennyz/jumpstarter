@@ -65,6 +65,45 @@ If no hooks are configured, the exporter transitions directly from lease
 assignment to `LEASE_READY` and from session end to `AVAILABLE`.
 ```
 
+### Lease Steps
+
+The exporter takes a lease through these steps. After each one, and whenever it is
+told something new, it looks at how far the hooks got and picks the next:
+
+<!-- A test in lease_steps_test.py fails when the arrows are not the ones the exporter can take. -->
+
+```{mermaid}
+stateDiagram-v2
+    [*] --> SET_UP: new lease
+    [*] --> SERVE: restart
+    [*] --> CLEAN_UP: restart
+    [*] --> RELEASE: restart
+    [*] --> HOLD: restart
+    SET_UP --> SERVE: set up
+    SET_UP --> CLEAN_UP: setup failed or lease ended
+    SET_UP --> CLOSE: exporter stops
+    SERVE --> CLEAN_UP: session or lease ended
+    SERVE --> CLOSE: exporter stops
+    CLEAN_UP --> RELEASE: a hook failed with endLease
+    CLEAN_UP --> HOLD: cleaned up
+    CLEAN_UP --> CLOSE: lease ended or exporter stops
+    RELEASE --> HOLD: release requested
+    RELEASE --> CLOSE: lease ended or exporter stops
+    HOLD --> CLOSE: lease ended or exporter stops
+    CLOSE --> [*]
+```
+
+- **`SET_UP`** runs the `beforeLease` hook.
+- **`SERVE`** lets the client use the drivers.
+- **`CLEAN_UP`** runs the `afterLease` hook.
+- **`RELEASE`** asks the controller to end the lease.
+- **`HOLD`** keeps the session open, so that the client can still read the outcome and
+  the logs of the hooks.
+- **`CLOSE`** closes the session.
+
+An exporter that restarts goes on with the step that its lease needs, see
+[Exporter Restarts](#exporter-restarts).
+
 ## Configuration
 
 Hooks are configured in the `hooks` section of the {term}`exporter config` file:

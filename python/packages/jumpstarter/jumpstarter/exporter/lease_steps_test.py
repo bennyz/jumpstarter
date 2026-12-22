@@ -1,8 +1,10 @@
 """next_step decides everything about a lease, so these tests walk every state a lease can reach."""
 
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
-from itertools import product
+from itertools import pairwise, product
+from pathlib import Path
 
 import pytest
 
@@ -82,6 +84,18 @@ LEFT_BEHIND = {
     for after in [None, *([RUNNING, *OUTCOMES] if before is not RUNNING else [])]
 }
 RESUMED = [lifetime for record in LEFT_BEHIND for lifetime in lifetimes(True, record)]
+
+
+HOOKS_DOC = Path(__file__).parents[5] / "docs/source/introduction/hooks.md"
+
+
+def test_documented_diagram_has_the_moves_that_a_lease_can_make():
+    # A lease that is closed at once is not drawn: there was nothing to do for it.
+    paths = [("[*]", *(step.name for step in lifetime.steps)) for lifetime in NEW + RESUMED if len(lifetime.steps) > 1]
+    moves = {move for path in paths for move in pairwise(path)}
+    diagram = HOOKS_DOC.read_text().split("stateDiagram-v2")[1].split("```")[0]
+    drawn = {move for move in re.findall(r"(\S+) --> (\w+)", diagram) if move[1] in Step.__members__}
+    assert drawn == moves, "the steps should have these arrows:\n" + "\n".join(f"{a} --> {b}" for a, b in sorted(moves))
 
 
 def test_steps_only_go_forward():

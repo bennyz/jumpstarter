@@ -5,9 +5,11 @@ import pytest
 from anyio import create_task_group, fail_after, sleep
 from google.protobuf import empty_pb2
 from jumpstarter_protocol import jumpstarter_pb2
+from structlog.contextvars import get_contextvars
 
 from jumpstarter.common import HOOK_WARNING_PREFIX, ExporterStatus
 from jumpstarter.config.exporter import HookConfigV1Alpha1
+from jumpstarter.exporter.conftest import TIMEOUT
 from jumpstarter.exporter.hooks import HookExecutor
 
 pytestmark = pytest.mark.anyio
@@ -162,8 +164,22 @@ async def test_stop_cuts_setup_off_and_cleans_up(lab):
         lab.controller.assign("A")
         await lab.event("setup waits")
         run.exporter.stop()
+        await lab.event("after A")
+        lab.open_gate("setup")  # does nothing: the hook's script is gone
         await run.finished()
+    await sleep(0.2)
     assert lab.events() == ["reset", "before A", "setup waits", "after A", "close"]
+
+
+async def test_stop_does_not_wait_to_retry_a_release(lab, monkeypatch):
+    monkeypatch.setattr("jumpstarter.exporter.exporter._RPC_BACKOFF_BASE", TIMEOUT * 2)
+    lab.controller.fail("ReleaseLease", grpc.StatusCode.UNAVAILABLE)
+    async with lab.idle(lab.exporter(lab.hooks(before=FAIL, on_failure="endLease"))) as run:
+        lab.controller.assign("A")
+        await lab.controller.until(lambda: lab.controller.calls["ReleaseLease"])
+        run.exporter.stop()
+        await run.finished()
+    assert lab.events() == ["reset", "before A", "close"]
 
 
 async def test_drain_serves_the_lease_to_its_end(lab):
@@ -270,6 +286,38 @@ async def test_exit_on_lease_end_stops_the_runtime_after_cleanup(lab, monkeypatc
     assert lab.events() == ["reset", "before A", "after A", "close", "runtime stopped"]
 
 
+async def test_exporter_that_exits_after_its_lease_is_not_offered_another(lab, monkeypatch):
+    monkeypatch.setattr("jumpstarter.exporter.exporter.shutdown_runtime_sidecar", lambda: None)
+    async with lab.idle(lab.exporter(lab.hooks(), exit_on_lease_end=True)) as run:
+        reported = len(lab.controller.statuses)
+        lab.controller.assign("A")
+        await lab.controller.status(ExporterStatus.LEASE_READY)
+        async with lab.session() as session:
+            await session.EndSession(jumpstarter_pb2.EndSessionRequest())
+            await _session_status(session, ExporterStatus.AVAILABLE)  # for the client to see that cleanup is over
+        lab.controller.end_lease()
+        await run.finished()
+    assert "AVAILABLE" not in lab.controller.statuses[reported:]
+
+
+async def test_logs_of_a_lease_carry_its_context(lab):
+    exporter = lab.exporter()
+    device_factory, contexts = exporter.device_factory, []
+
+    def device():
+        contexts.append(get_contextvars())
+        return device_factory()
+
+    exporter.device_factory = device
+    async with lab.idle(exporter):
+        lab.controller.assign("A", client="ci", build_id="nightly-42", lease_id="not A")
+        await lab.controller.status(ExporterStatus.LEASE_READY)
+    assert contexts == [
+        {"exporter": "lab"},
+        {"exporter": "lab", "lease_id": "A", "client": "ci", "build_id": "nightly-42"},
+    ]
+
+
 async def test_clients_connect_only_once_setup_is_over(lab):
     async with lab.idle(lab.exporter(lab.hooks(before=lab.gate("setup"), after=lab.gate("cleanup")))):
         lab.controller.assign("A")
@@ -302,6 +350,20 @@ async def test_standalone_exporter_runs_its_hooks_around_one_session(lab, drain)
     assert run.error is None
     assert lab.events() == ["reset", "before standalone", "after standalone", "close"]
     assert lab.controller.calls == {}
+
+
+async def test_standalone_exporter_cleans_up_when_the_client_ends_the_session(lab):
+    exporter = lab.exporter(lab.hooks())
+    async with lab.running(exporter, lambda: exporter.serve_standalone_tcp("127.0.0.1", 0)) as run:
+        await lab.event("before standalone")
+        async with lab.session() as session:
+            await _session_status(session, ExporterStatus.LEASE_READY)
+            await session.EndSession(jumpstarter_pb2.EndSessionRequest())
+            await _session_status(session, ExporterStatus.AVAILABLE)
+        assert lab.events() == ["reset", "before standalone", "after standalone"]
+        exporter.stop()
+        await run.finished()
+    assert lab.events() == ["reset", "before standalone", "after standalone", "close"]
 
 
 async def test_only_the_configured_hook_runs(lab):

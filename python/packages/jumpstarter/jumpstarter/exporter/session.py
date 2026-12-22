@@ -1,5 +1,5 @@
 import logging
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Self
@@ -79,6 +79,8 @@ class Session(
     mapping: dict[UUID, "Driver"]
     motd: str | None = None
     lease_context: "LeaseContext | None" = field(init=False, default=None)
+    on_end_session: Callable[[], None] | None = field(init=False, default=None)
+    """Told when the client ends the session of the lease; None outside a lease."""
 
     _log_fanout: LogFanOut = field(init=False)
     _logging_handler: LogHandler = field(init=False)
@@ -504,9 +506,8 @@ class Session(
         """End the current session and trigger the afterLease hook.
 
         This is called by the client when it's done with the session. The method
-        signals the end_session_requested event and returns immediately, allowing
-        the client to keep receiving logs via LogStream while the afterLease hook
-        runs asynchronously.
+        returns immediately, allowing the client to keep receiving logs via
+        LogStream while the afterLease hook runs asynchronously.
 
         The client should:
         1. Keep LogStream running after calling EndSession
@@ -521,18 +522,14 @@ class Session(
         """
         logger.debug("EndSession RPC called by client")
 
-        if self.lease_context is None:
+        if self.on_end_session is None:
             logger.debug("EndSession called but no lease context available")
             return jumpstarter_pb2.EndSessionResponse(
                 success=False,
                 message="No active lease context",
             )
 
-        # Signal that the client wants to end the session
-        # The afterLease hook will run asynchronously via _handle_end_session
-        logger.debug("Setting end_session_requested event...")
-        self.lease_context.end_session_requested.set()
-        logger.debug("end_session_requested event SET, returning response")
+        self.on_end_session()
 
         # Return immediately - don't wait for afterLease hook
         # The client should continue receiving logs and monitor status for AVAILABLE

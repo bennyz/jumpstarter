@@ -238,13 +238,16 @@ tls_key = key.private_bytes(
 
 
 @pytest.fixture
-async def mock_controller(tmp_path, monkeypatch):
+def tls_server_credentials():
+    return grpc.ssl_server_credentials(private_key_certificate_chain_pairs=[(tls_key, tls_crt)])
+
+
+@pytest.fixture
+async def mock_controller(tmp_path, monkeypatch, tls_server_credentials):
     monkeypatch.setenv("JUMPSTARTER_GRPC_INSECURE", "1")
 
     server = grpc.aio.server()
-    port = server.add_secure_port(
-        "127.0.0.1:0", grpc.ssl_server_credentials(private_key_certificate_chain_pairs=[(tls_key, tls_crt)])
-    )
+    port = server.add_secure_port("127.0.0.1:0", tls_server_credentials)
 
     controller = MockController(router_endpoint=f"127.0.0.1:{port}")
     router = MockRouter()

@@ -45,7 +45,7 @@ from jumpstarter.exporter.hook_record import update_request
 from jumpstarter.exporter.hooks import HookExecutor
 from jumpstarter.exporter.inputs import InputBuffer, Inputs, LeaseKey
 from jumpstarter.exporter.lease_context import LeaseContext
-from jumpstarter.exporter.lease_steps import HOOK_NAMES, HookState, HookType, StopMode
+from jumpstarter.exporter.lease_steps import HOOK_NAMES, HookState, HookType, Running, StopMode
 from jumpstarter.exporter.lifecycle import DisconnectClients, Lifecycle, OpenSession
 from jumpstarter.exporter.metrics_stream import MetricsStreamClient
 from jumpstarter.exporter.session import Session
@@ -870,7 +870,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         """
 
         def is_pointless(inputs: Inputs) -> bool:
-            return inputs.stopping and not state.finished
+            return inputs.stopping and isinstance(state, Running)
 
         request = update_request(key.name, key.uid, hook, state)
         description = f"{HOOK_NAMES[hook]} hook of lease {key.name} as {state.phase.name.lower()}"

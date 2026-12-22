@@ -8,7 +8,7 @@ from anyio import Event
 from jumpstarter.common import ExporterStatus
 from jumpstarter.config.env import JMP_DRIVERS_ALLOW, JUMPSTARTER_HOST
 from jumpstarter.exporter.inputs import LeaseKey
-from jumpstarter.exporter.lease_steps import LeaseRecord
+from jumpstarter.exporter.lease_steps import LeaseRecord, NotSetUp
 
 if TYPE_CHECKING:
     from jumpstarter.exporter.session import Session
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 class LeaseContext:
     key: LeaseKey
     client_name: str = ""
-    record: LeaseRecord = field(default_factory=LeaseRecord)
+    record: LeaseRecord = field(default_factory=NotSetUp)
     resumable: bool = False
     """The controller has the record too, so the lease can outlive this exporter process."""
     session: "Session | None" = None

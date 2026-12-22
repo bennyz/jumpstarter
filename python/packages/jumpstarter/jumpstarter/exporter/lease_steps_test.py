@@ -8,12 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from jumpstarter.common import HOOK_WARNING_PREFIX, ExporterStatus, LeaseHookPhase
+from jumpstarter.common import HOOK_WARNING_PREFIX, ExporterStatus
 from jumpstarter.config.exporter import HookInstanceConfigV1Alpha1
-from jumpstarter.exporter.conftest import OUTCOMES, RUNNING, SKIPPED, SUCCEEDED, failed, results
+from jumpstarter.exporter.conftest import OUTCOMES, RUNNING, SKIPPED, SUCCEEDED, failed, record_of, results
 from jumpstarter.exporter.lease_steps import (
-    HookState,
+    Failed,
     LeaseRecord,
+    Running,
+    Skipped,
     Step,
     StopMode,
     next_step,
@@ -77,9 +79,9 @@ def lifetimes(
                     yield from lifetimes(resumable, result, (*steps, step), during)
 
 
-NEW = [lifetime for resumable in (False, True) for lifetime in lifetimes(resumable, LeaseRecord())]
+NEW = [lifetime for resumable in (False, True) for lifetime in lifetimes(resumable, record_of())]
 LEFT_BEHIND = {
-    LeaseRecord(before, after)
+    record_of(before, after)
     for before in [RUNNING, *OUTCOMES]
     for after in [None, *([RUNNING, *OUTCOMES] if before is not RUNNING else [])]
 }
@@ -136,13 +138,18 @@ def test_clients_are_not_served_after_a_setup_that_gives_up_the_lease():
 
 def test_clients_are_not_served_once_the_controller_refused_the_setup():
     for before in [RUNNING, *OUTCOMES]:
-        for lifetime in lifetimes(True, LeaseRecord(before, refused=True)):
+        for lifetime in lifetimes(True, record_of(before, refused=True)):
             assert not {Step.SET_UP, Step.SERVE} & set(lifetime.steps)
 
 
-@pytest.mark.parametrize("before", [SKIPPED, SUCCEEDED, failed("warn"), failed("")])
+def test_a_lease_is_closed_after_its_cleanup_if_the_controller_refused_a_change_to_its_record():
+    for before, after in product(OUTCOMES, [RUNNING, *OUTCOMES]):
+        assert ASSIGNED.next_step(record_of(before, after, refused=True), resumable=True) is Step.CLOSE
+
+
+@pytest.mark.parametrize("before", [SKIPPED, SUCCEEDED, failed("warn"), failed(None)])
 def test_a_lease_that_was_set_up_is_served_until_its_session_ends(before):
-    record = LeaseRecord(before)
+    record = record_of(before)
     assert ASSIGNED.next_step(record, resumable=True) is Step.SERVE
     assert Told(end_session=True).next_step(record, resumable=True) is Step.CLEAN_UP
 
@@ -150,39 +157,41 @@ def test_a_lease_that_was_set_up_is_served_until_its_session_ends(before):
 @pytest.mark.parametrize("held", [True, False])
 def test_a_cut_off_hook_is_taken_up_again(held):
     def step(before, after=None):
-        return Told(held=held).next_step(LeaseRecord(before, after), resumable=True)
+        return Told(held=held).next_step(record_of(before, after), resumable=True)
 
     assert step(RUNNING) is (Step.SET_UP if held else Step.CLEAN_UP)
     assert step(SUCCEEDED, RUNNING) is Step.CLEAN_UP
 
 
+CUT_OFF = "beforeLease hook did not finish: it was cut off by"
+
+
 @pytest.mark.parametrize(
     ("cut_off", "config", "expected"),
     [
-        (None, {}, (LeaseHookPhase.RUNNING, "", 1)),
-        (1, {}, (LeaseHookPhase.RUNNING, "", 2)),
-        (2, {}, (LeaseHookPhase.RUNNING, "", 3)),
-        (3, {"on_failure": "endLease"}, (LeaseHookPhase.FAILED, "endLease", 3)),
-        (None, {"on_interrupt": "fail"}, (LeaseHookPhase.RUNNING, "", 1)),
-        (1, {"on_interrupt": "fail"}, (LeaseHookPhase.FAILED, "warn", 1)),
-        (None, None, (LeaseHookPhase.SKIPPED, "", 1)),
-        (2, None, (LeaseHookPhase.SKIPPED, "", 2)),
+        (None, {}, Running(attempts=1)),
+        (1, {}, Running(attempts=2)),
+        (2, {}, Running(attempts=3)),
+        (3, {"on_failure": "endLease"}, Failed(f"{CUT_OFF} 3 exporter restarts", "endLease", attempts=3)),
+        (None, {"on_interrupt": "fail"}, Running(attempts=1)),
+        (1, {"on_interrupt": "fail"}, Failed(f"{CUT_OFF} an exporter restart", "warn", attempts=1)),
+        (None, None, Skipped("no beforeLease hook configured", attempts=1)),
+        (2, None, Skipped("no beforeLease hook configured", attempts=2)),
     ],
 )
 def test_how_a_hook_starts(cut_off, config, expected):
-    record = LeaseRecord(HookState(LeaseHookPhase.RUNNING, attempts=cut_off) if cut_off else None)
+    record = record_of(Running(attempts=cut_off) if cut_off else None)
     hook = HookInstanceConfigV1Alpha1(script="true", **config) if config is not None else None
-    state = start_hook("before_lease", record, hook, has_client=True)
-    assert (state.phase, state.on_failure, state.attempts) == expected
+    assert start_hook("before_lease", record, hook, has_client=True) == expected
 
 
 @pytest.mark.parametrize("has_client", [True, False])
 @pytest.mark.parametrize("before", OUTCOMES)
 def test_cleanup_runs_unless_setup_gave_up_or_there_was_no_client(before, has_client):
     hook = HookInstanceConfigV1Alpha1(script="true")
-    state = start_hook("after_lease", LeaseRecord(before), hook, has_client=has_client)
+    state = start_hook("after_lease", record_of(before), hook, has_client=has_client)
     runs = has_client and before not in (failed("endLease"), failed("exit"))
-    assert state.phase is (LeaseHookPhase.RUNNING if runs else LeaseHookPhase.SKIPPED)
+    assert isinstance(state, Running if runs else Skipped)
 
 
 @pytest.mark.parametrize(
@@ -197,7 +206,7 @@ def test_cleanup_runs_unless_setup_gave_up_or_there_was_no_client(before, has_cl
             ExporterStatus.LEASE_READY,
             f"{HOOK_WARNING_PREFIX}beforeLease hook warning: exit code 3",
         ),
-        (failed(""), None, ExporterStatus.BEFORE_LEASE_HOOK_FAILED, "beforeLease hook failed: exit code 3"),
+        (failed(None), None, ExporterStatus.BEFORE_LEASE_HOOK_FAILED, "beforeLease hook failed: exit code 3"),
         (
             failed("exit"),
             SKIPPED,
@@ -221,6 +230,5 @@ def test_cleanup_runs_unless_setup_gave_up_or_there_was_no_client(before, has_cl
     ],
 )
 def test_reported_status_says_how_the_hooks_went(before, after, status, message):
-    before = replace(before, message="exit code 3")
-    after = after and replace(after, message="exit code 3")
-    assert reported_status(LeaseRecord(before, after)) == (status, message)
+    hooks = [replace(hook, message="exit code 3") if isinstance(hook, Failed) else hook for hook in (before, after)]
+    assert reported_status(record_of(*hooks)) == (status, message)

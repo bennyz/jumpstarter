@@ -16,20 +16,27 @@ from typing import TYPE_CHECKING, Protocol, assert_never
 
 from anyio import move_on_after
 
-from jumpstarter.common import ExporterStatus, LeaseHookPhase
+from jumpstarter.common import ExporterStatus
 from jumpstarter.exporter.hooks import HookExecutionError
 from jumpstarter.exporter.inputs import Inputs, LeaseKey
 from jumpstarter.exporter.lease_context import LeaseContext
 from jumpstarter.exporter.lease_steps import (
     HOOK_NAMES,
+    Failed,
+    Finished,
     HookState,
     HookType,
-    LeaseRecord,
+    NotSetUp,
+    OpenStep,
+    Running,
+    SettingUp,
     Step,
     StopMode,
+    Succeeded,
     next_step,
     reported_status,
     start_hook,
+    with_hook,
 )
 from jumpstarter.logging import clear_log_context, set_log_context
 
@@ -115,7 +122,7 @@ class Lifecycle:
         if record is None or not self.exporter.records_lease_hooks:
             return LeaseContext(key, client_name)
         is_known = (record.lease_name, record.lease_uid) == (key.name, key.uid)
-        return LeaseContext(key, client_name, record.hooks if is_known else LeaseRecord(), resumable=True)
+        return LeaseContext(key, client_name, record.hooks if is_known else NotSetUp(), resumable=True)
 
     async def _run_lease(self, lease: LeaseContext) -> None:
         if (first := self._next_step(lease)) is Step.CLOSE:
@@ -151,7 +158,7 @@ class Lifecycle:
             lease.resumable,
         )
 
-    async def _perform(self, step: Step, lease: LeaseContext, disconnect_clients: DisconnectClients) -> None:
+    async def _perform(self, step: OpenStep, lease: LeaseContext, disconnect_clients: DisconnectClients) -> None:
         match step:
             case Step.SET_UP:
                 await self._run_hook(lease, "before_lease")
@@ -174,8 +181,6 @@ class Lifecycle:
             case Step.HOLD:
                 await self._report(lease)
                 await self._while_next_step_is(step, lease)
-            case Step.CLOSE:
-                raise AssertionError("a closed lease has no step to perform")
             case _:
                 assert_never(step)
 
@@ -197,15 +202,15 @@ class Lifecycle:
         has_client = lease.client_name != "" or self.exporter.standalone
         state = start_hook(hook, lease.record, self.exporter.hook_config(hook), has_client=has_client)
         if getattr(lease.record, hook) is not None:
-            outcome = state.message if state.finished else f"starting attempt {state.attempts}"
+            outcome = f"starting attempt {state.attempts}" if isinstance(state, Running) else state.message
             logger.warning("%s hook of lease %s was cut off by an exporter restart: %s", name, lease.key.name, outcome)
         if not await self._record(lease, hook, state):
             return
-        if not state.finished:
+        if isinstance(state, Running):
             await self._report(lease)
             state = replace(await self._hook_outcome(lease, hook), attempts=state.attempts)
             await self._record(lease, hook, state)
-        if state.on_failure == "exit":
+        if isinstance(state, Failed) and state.on_failure == "exit":
             await self._report(lease)
             # Not to the session, whose client still has to see why.
             message = f"Exporter shutting down due to {name} hook failure"
@@ -217,25 +222,23 @@ class Lifecycle:
 
         If the controller did not get the start of the last attempt, it has the one before.
         """
-        before = lease.record.before_lease
-        assert before is not None
-        if before.finished:
+        if not isinstance(lease.record, SettingUp):
             return
-        for attempts in range(before.attempts, 0, -1):
-            state = HookState(LeaseHookPhase.FAILED, message="beforeLease hook was cut off", attempts=attempts)
+        for attempts in range(lease.record.before_lease.attempts, 0, -1):
+            state = Failed("beforeLease hook was cut off", None, attempts=attempts)
             if await self._record(lease, "before_lease", state):
                 return
 
     async def _record(self, lease: LeaseContext, hook: HookType, state: HookState) -> bool:
         """Write down a hook's state, with the controller too if the lease is resumable."""
         # Before the write, which can reach the controller even if its reply is lost.
-        lease.record = replace(lease.record, **{hook: state})
+        lease.record = with_hook(lease.record, hook, state)
         if not lease.resumable or await self.exporter.record_hook(lease.key, hook, state):
             return True
         lease.record = replace(lease.record, refused=True)
         return False
 
-    async def _hook_outcome(self, lease: LeaseContext, hook: HookType) -> HookState:
+    async def _hook_outcome(self, lease: LeaseContext, hook: HookType) -> Finished:
         """Run the hook's script."""
         executor = self.exporter.hook_executor
         assert executor is not None
@@ -246,13 +249,13 @@ class Lifecycle:
                 warning = await executor.execute_after_lease_hook(lease)
         except HookExecutionError as error:
             logger.error("%s hook of lease %s failed: %s", HOOK_NAMES[hook], lease.key.name, error)
-            return HookState(LeaseHookPhase.FAILED, on_failure=error.on_failure, message=str(error))
+            return Failed(str(error), error.on_failure)
         except Exception as error:
             logger.exception("%s hook of lease %s failed unexpectedly", HOOK_NAMES[hook], lease.key.name)
-            return HookState(LeaseHookPhase.FAILED, message=str(error))
+            return Failed(str(error), None)
         if warning:
-            return HookState(LeaseHookPhase.FAILED, on_failure="warn", message=warning)
-        return HookState(LeaseHookPhase.SUCCEEDED)
+            return Failed(warning, "warn")
+        return Succeeded()
 
     async def _report(self, lease: LeaseContext) -> None:
         status = reported_status(lease.record)

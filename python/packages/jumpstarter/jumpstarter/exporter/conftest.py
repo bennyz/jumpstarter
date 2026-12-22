@@ -24,21 +24,43 @@ from jumpstarter.config.tls import TLSConfigV1Alpha1
 from jumpstarter.driver import Driver
 from jumpstarter.exporter.exporter import Exporter
 from jumpstarter.exporter.hooks import HookExecutor
-from jumpstarter.exporter.lease_steps import HookState, LeaseRecord, Step, StopMode
+from jumpstarter.exporter.lease_steps import (
+    Failed,
+    Finished,
+    HookState,
+    LeaseRecord,
+    NotSetUp,
+    OnFailure,
+    Running,
+    Skipped,
+    Step,
+    StopMode,
+    Succeeded,
+    with_hook,
+)
 from jumpstarter.exporter.lifecycle import Lifecycle
 
 TIMEOUT = 15
 
-RUNNING = HookState(LeaseHookPhase.RUNNING)
-SKIPPED = HookState(LeaseHookPhase.SKIPPED)
-SUCCEEDED = HookState(LeaseHookPhase.SUCCEEDED)
+RUNNING = Running()
+SKIPPED = Skipped("")
+SUCCEEDED = Succeeded()
 
 
-def failed(on_failure: str) -> HookState:
-    return HookState(LeaseHookPhase.FAILED, on_failure=on_failure)
+def failed(on_failure: OnFailure | None) -> Failed:
+    return Failed("", on_failure)
 
 
-OUTCOMES = [SKIPPED, SUCCEEDED, failed("warn"), failed("endLease"), failed("exit"), failed("")]
+OUTCOMES: list[Finished] = [SKIPPED, SUCCEEDED, failed("warn"), failed("endLease"), failed("exit"), failed(None)]
+
+
+def record_of(before: HookState | None = None, after: HookState | None = None, *, refused: bool = False) -> LeaseRecord:
+    record: LeaseRecord = NotSetUp(refused=refused)
+    if before is not None:
+        record = with_hook(record, "before_lease", before)
+    if after is not None:
+        record = with_hook(record, "after_lease", after)
+    return record
 
 
 def results(step: Step, record: LeaseRecord, *, resumable: bool, forced: bool) -> list[LeaseRecord]:
@@ -48,12 +70,12 @@ def results(step: Step, record: LeaseRecord, *, resumable: bool, forced: bool) -
         case Step.SET_UP | Step.CLEAN_UP:
             hook = "before_lease" if step is Step.SET_UP else "after_lease"
             if step is Step.CLEAN_UP and record.before_lease == RUNNING:
-                record = replace(record, before_lease=failed(""))
-            done = [replace(record, **{hook: state}) for state in OUTCOMES]
+                record = with_hook(record, "before_lease", failed(None))
+            done = [with_hook(record, hook, state) for state in OUTCOMES]
             if resumable:
-                done += [replace(record, **{hook: state}, refused=True) for state in [RUNNING, *OUTCOMES]]
+                done += [replace(with_hook(record, hook, state), refused=True) for state in [RUNNING, *OUTCOMES]]
             if forced:
-                cut_off += [record, replace(record, **{hook: RUNNING})]
+                cut_off += [record, with_hook(record, hook, RUNNING)]
             return done + cut_off
         case Step.RELEASE:
             return [replace(record, release_requested=True), *cut_off]
@@ -65,7 +87,15 @@ def outline(record: LeaseRecord) -> LeaseRecord:
     """A record without what next_step does not look at: attempts and messages."""
 
     def state(hook: HookState | None) -> HookState | None:
-        return HookState(hook.phase, hook.on_failure) if hook is not None else None
+        match hook:
+            case None:
+                return None
+            case Failed():
+                return failed(hook.on_failure)
+            case Skipped():
+                return SKIPPED
+            case _:
+                return replace(hook, attempts=1)
 
     return replace(record, before_lease=state(record.before_lease), after_lease=state(record.after_lease))
 
